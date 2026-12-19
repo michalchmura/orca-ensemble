@@ -3,7 +3,8 @@
 #   1. fast-forwards the mirror branch (main) to upstream's main;
 #   2. rebases the fork branch (nq/main) onto it, dropping earlier fork release commits and taking upstream's dist/
 #      (it is rebuilt below);
-#   3. type-checks, tests and builds;
+#   3. marks the fork as "[MC] Ensemble" (scripts/fork-brand.mjs; the release commit carries it, so no fork commit
+#      patches upstream's lines and the brand can't conflict), then type-checks, tests and builds;
 #   4. when the fork branch has its own commits and its tip is not a fork release yet, commits a release
 #      `v<upstream version>-nq.<n>` (a semver prerelease, so it never collides with an upstream version), tags it and
 #      pushes the branch (with a lease) and the tag.
@@ -84,7 +85,15 @@ To resolve: \`git fetch upstream && git checkout $BRANCH && git rebase -i upstre
 fi
 output rebased "$rebased"
 
-# 3. Checks.
+# 3. Brand, then checks. A rebase drops the last release commit, which carried the brand; this puts it back.
+if ! brand_log=$(node scripts/fork-brand.mjs 2>&1); then
+  fail 4 brand "Upstream main rebased cleanly onto \`$BRANCH\`, but \`scripts/fork-brand.mjs\` can't mark it as \"[MC] Ensemble\": upstream renamed or moved a place it brands. Update \`RULES\` there. Nothing was pushed.
+
+\`\`\`
+$brand_log
+\`\`\`"
+fi
+echo "$brand_log"
 if ! bash -c "$CHECK_CMD"; then
   fail 4 checks "Upstream main rebased cleanly onto \`$BRANCH\`, but type-check or tests failed. Nothing was pushed; see the run log."
 fi
@@ -122,7 +131,8 @@ VERSION="$version" node -e '
   fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
 '
 npm run build >/dev/null
-git add package.json package-lock.json orca-plugin.json dist
+git add -u
+git add dist
 git commit --quiet -m "${RELEASE_PREFIX} v${version}" -m "Upstream ${up}, rebased: ${rebased}."
 git tag "v${version}"
 output version "$version"
