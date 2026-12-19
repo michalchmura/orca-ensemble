@@ -1,0 +1,83 @@
+# Hourly: fast-forward main to DueGin/orca-ensemble's main, rebase nq/main onto it, test, and release
+# v<upstream version>-nq.<n>. A conflict or a failed check opens (or updates) an issue labelled upstream-sync
+# instead of pushing. See docs/fork.md.
+name: Upstream sync
+
+on:
+  schedule:
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Don't push, tag or release"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: nq/main
+          fetch-depth: 0
+          # Rebased commits carry .github/workflows files; GITHUB_TOKEN may not push those. SYNC_TOKEN, a token with
+          # contents and workflows write on this repository, lets it; without it the push step reports why.
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Git identity
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+      - name: Sync, test and release
+        id: sync
+        env:
+          DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          SYNC_REPORT: ${{ runner.temp }}/sync-report.md
+        run: scripts/upstream-sync.sh
+      - name: GitHub release
+        if: steps.sync.outputs.version && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.sync.outputs.version }}
+          UPSTREAM: ${{ steps.sync.outputs.upstream }}
+        run: |
+          notes="Fork build of DueGin/orca-ensemble at upstream \`$UPSTREAM\`, with this fork's patches on top (rebased: ${{ steps.sync.outputs.rebased }})."
+          notes="$notes"$'\n\n'"Install: \`orca plugin install https://github.com/${{ github.repository }}#v$VERSION\`"
+          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes "$notes"
+      - name: Close resolved sync issues
+        if: success() && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for n in $(gh issue list --label upstream-sync --state open --json number --jq '.[].number'); do
+            gh issue close "$n" --comment "Resolved: the sync at upstream \`${{ steps.sync.outputs.upstream }}\` went through (${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+          done
+      - name: Open an issue
+        if: failure() && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RESULT: ${{ steps.sync.outputs.result }}
+          UPSTREAM: ${{ steps.sync.outputs.upstream }}
+          REPORT: ${{ runner.temp }}/sync-report.md
+        run: |
+          [ -s "$REPORT" ] || echo "The upstream sync failed before it wrote a report: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" > "$REPORT"
+          gh label create upstream-sync --color D93F0B --description "Hourly upstream sync needs a person" 2>/dev/null || true
+          title="Upstream sync: ${RESULT:-failed} at ${UPSTREAM:0:12}"
+          existing=$(gh issue list --label upstream-sync --state open --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
+          if [ -n "$existing" ]; then
+            gh issue comment "$existing" --body-file "$REPORT"
+          else
+            gh issue create --title "$title" --label upstream-sync --body-file "$REPORT"
+          fi
