@@ -864,7 +864,7 @@ export class OrcaAdapter {
   private async sender(path: string): Promise<string> {
     const known = this.senders.get(path);
     if (known && (await this.terminalAlive(known))) return known;
-    const created = await this.runCli<{ terminal: { handle: string } }>(["terminal", "create", "--worktree", `path:${path}`, "--title", "Ensemble", "--command", senderCommand()], 60_000);
+    const created = await this.runCli<{ terminal: { handle: string } }>(["terminal", "create", "--worktree", `path:${path}`, "--title", "[MC] Ensemble", "--command", senderCommand()], 60_000);
     this.senders.set(path, created.terminal.handle);
     return created.terminal.handle;
   }

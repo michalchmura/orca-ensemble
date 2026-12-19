@@ -544,7 +544,7 @@ export const STRINGS = {
    "total": "Total"
   },
   "app": {
-   "title": "Ensemble",
+   "title": "[MC] Ensemble",
    "tabs": {
     "session": "Session",
     "start": "Start",
@@ -1182,7 +1182,7 @@ export const STRINGS = {
    "total": "合计"
   },
   "app": {
-   "title": "智能体团队",
+   "title": "[MC] 智能体团队",
    "tabs": {
     "session": "会话",
     "start": "开始",
@@ -1823,7 +1823,7 @@ export const STRINGS = {
    "total": "合計"
   },
   "app": {
-   "title": "代理團隊",
+   "title": "[MC] 代理團隊",
    "tabs": {
     "session": "工作階段",
     "start": "開始",
