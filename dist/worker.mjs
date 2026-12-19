@@ -171,7 +171,7 @@ var ENV = {
 
 // src/worker/adapter.ts
 import { execFile as execFile2, execFileSync } from "node:child_process";
-import { existsSync as existsSync3 } from "node:fs";
+import { closeSync, existsSync as existsSync3, openSync, readSync } from "node:fs";
 import { homedir as homedir2, platform } from "node:os";
 import { delimiter, dirname, join as join3, posix as posix3, win32 as win323 } from "node:path";
 
@@ -9254,13 +9254,31 @@ function cliBeside(execPath, os = platform()) {
   if (os === "linux") {
     const launcher = join3(dirname(execPath), "resources", "bin", LINUX_LAUNCHER);
     if (existsSync3(launcher)) return launcher;
+    for (let dir = dirname(execPath), depth = 0; depth < 5; dir = dirname(dir), depth += 1) {
+      const server = join3(dir, "bin", LINUX_LAUNCHER);
+      if (existsSync3(server) && existsSync3(join3(dir, "orcad"))) return server;
+    }
   }
   return null;
+}
+function notOrcaCli(path) {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const head = Buffer.alloc(64);
+      const read = readSync(fd, head, 0, head.length, 0);
+      return /^#!\S*python/.test(head.subarray(0, read).toString("utf8"));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
 }
 function cliMissing(os = platform()) {
   const base = "The orca CLI was not found: it is neither beside Orca nor named by ORCA_CLI_COMMAND, ORCA_CLI_BIN_DIR or PATH.";
   if (os !== "linux") return base;
-  return `${base} Link Orca's own shim into a folder on PATH, then restart the plugin: ln -sfn ~/.config/orca/linux-orca-cli-shim/orca ~/.local/bin/orca && orca plugin restart duegin.ensemble`;
+  return `${base} Link Orca's own shim into a folder on PATH, then restart the plugin: ln -sfn ~/.config/orca/linux-orca-cli-shim/orca ~/.local/bin/orca && orca plugin restart <the plugin's key in orca plugin list>`;
 }
 function cliFromEnv(env = process.env, os = platform()) {
   const name2 = orcaCliName(os);
@@ -9273,7 +9291,7 @@ function cliOnPath(env = process.env, os = platform()) {
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     const candidate = join3(dir, name2);
-    if (existsSync3(candidate)) return candidate;
+    if (existsSync3(candidate) && !notOrcaCli(candidate)) return candidate;
   }
   return null;
 }

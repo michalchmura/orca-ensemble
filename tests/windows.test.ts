@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runOrca } from "../src/cli/orca-cli";
 import { cliBeside, cliCommand, cliFromEnv, cliMissing, terminalGone, cliOnPath, listModelsCommand, OrcaAdapter, type OrcaWorker } from "../src/worker/adapter";
@@ -106,6 +106,29 @@ describe("finding Orca's CLI", () => {
     expect(cliFromEnv({ ORCA_CLI_COMMAND: shim }, "linux")).toBe(shim);
     expect(cliFromEnv({ ORCA_CLI_BIN_DIR: shimDir }, "linux")).toBe(shim);
     expect(cliFromEnv({ ORCA_CLI_COMMAND: join(root, "gone"), ORCA_CLI_BIN_DIR: join(root, "gone") }, "linux")).toBeNull();
+  });
+
+  it("finds a headless Orca server's CLI launcher above its bundled Node", () => {
+    const release = join(install(), "releases", "1.4.314");
+    const node = join(release, "runtimes", "node-abc", "bin", "node");
+    mkdirSync(join(release, "bin"), { recursive: true });
+    mkdirSync(join(release, "orcad"), { recursive: true });
+    mkdirSync(dirname(node), { recursive: true });
+    expect(cliBeside(node, "linux")).toBeNull();
+    writeFileSync(join(release, "bin", "orca-ide"), "#!/bin/sh\n");
+    expect(cliBeside(node, "linux")).toBe(join(release, "bin", "orca-ide"));
+    expect(cliBeside(node, "darwin")).toBeNull();
+  });
+
+  it("passes over GNOME's screen reader, also called orca, on PATH", () => {
+    const reader = join(root, "usr-bin");
+    const bin = join(root, "path-bin");
+    mkdirSync(reader, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(join(reader, "orca"), "#!/usr/bin/python3\n#\n# Orca\n");
+    expect(cliOnPath({ PATH: reader }, "linux")).toBeNull();
+    writeFileSync(join(bin, "orca"), "#!/usr/bin/env sh\n");
+    expect(cliOnPath({ PATH: `${reader}:${bin}` }, "linux")).toBe(join(bin, "orca"));
   });
 
   it("falls back to the orca on PATH, never on Windows", () => {

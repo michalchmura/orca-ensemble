@@ -6,7 +6,7 @@
 // orchestration mail, which Orca delivers when its current turn ends, and which needs a terminal as the sender. The
 // plugin keeps one quiet terminal per workspace for that ("Ensemble"), made when a chat first needs a message.
 import { execFile, execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { CHAT_HANDLE_PREFIX, chatHandleFromPaneKey, chatSessionId, isChatHandle, parseOmpModels, parsePiModels, type Surface } from "../shared/agents";
@@ -153,15 +153,37 @@ export function cliBeside(execPath: string, os: NodeJS.Platform = platform()): s
   if (os === "linux") {
     const launcher = join(dirname(execPath), "resources", "bin", LINUX_LAUNCHER);
     if (existsSync(launcher)) return launcher;
+    // A headless Orca server (`orca serve`) runs plugins under its bundled Node (<release>/runtimes/node-…/bin/node)
+    // and ships its CLI as <release>/bin/orca-ide, the server-only launcher.
+    for (let dir = dirname(execPath), depth = 0; depth < 5; dir = dirname(dir), depth += 1) {
+      const server = join(dir, "bin", LINUX_LAUNCHER);
+      if (existsSync(server) && existsSync(join(dir, "orcad"))) return server;
+    }
   }
   return null;
+}
+
+/** Whether a file named `orca` is some other program: GNOME's screen reader is a Python script at /usr/bin/orca. */
+function notOrcaCli(path: string): boolean {
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const head = Buffer.alloc(64);
+      const read = readSync(fd, head, 0, head.length, 0);
+      return /^#!\S*python/.test(head.subarray(0, read).toString("utf8"));
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
 }
 
 /** Why there is no CLI, and on Linux what makes one findable: the shim Orca keeps in its profile folder, on PATH. */
 export function cliMissing(os: NodeJS.Platform = platform()): string {
   const base = "The orca CLI was not found: it is neither beside Orca nor named by ORCA_CLI_COMMAND, ORCA_CLI_BIN_DIR or PATH.";
   if (os !== "linux") return base;
-  return `${base} Link Orca's own shim into a folder on PATH, then restart the plugin: ln -sfn ~/.config/orca/linux-orca-cli-shim/orca ~/.local/bin/orca && orca plugin restart duegin.ensemble`;
+  return `${base} Link Orca's own shim into a folder on PATH, then restart the plugin: ln -sfn ~/.config/orca/linux-orca-cli-shim/orca ~/.local/bin/orca && orca plugin restart <the plugin's key in orca plugin list>`;
 }
 
 /**
@@ -185,7 +207,7 @@ export function cliOnPath(env: NodeJS.ProcessEnv = process.env, os: NodeJS.Platf
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, name);
-    if (existsSync(candidate)) return candidate;
+    if (existsSync(candidate) && !notOrcaCli(candidate)) return candidate;
   }
   return null;
 }
