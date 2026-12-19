@@ -55,14 +55,17 @@ script. `tests/fork-brand.test.ts` runs it on this checkout's files, so a pull r
    `orca-plugin.json`, the brand and a fresh `dist/`, tags it, pushes `nq/main` with `--force-with-lease` and the tag, and
    publishes a GitHub release. `-nq.<n>` is a semver prerelease, so it never collides with an upstream version.
 
-**Tags.** Upstream's tags never reach the fork. Semver ranks `v0.5.28` above `v0.5.28-nq.1`, so one upstream tag on
-the fork makes an unpinned `orca plugin install michalchmura/orca-ensemble` (or `orca plugin update`) pick upstream's
-code. The script adds the upstream remote with `--no-tags` (and sets it on an existing one), fetches named refspecs
-only, pushes only the release tag it made (with `push.followTags` off), and stops before step 1 (exit 6, an issue
-listing them) when the fork already carries a non-fork tag at or above its latest release; delete those with
-`git push origin :refs/tags/<tag>`. Older upstream tags (up to `v0.5.27`) are left alone. `tests/upstream-sync.test.ts`
-runs the script on throwaway repositories to check this. In a local clone, keep upstream's tags out with
-`git config remote.upstream.tagOpt --no-tags`, and never `git push --tags` to `origin`.
+**Tags.** Upstream's tags never reach the fork. Without a ref, Orca's installer takes the newest *stable* tag whenever
+the repository has one, and looks at prereleases such as `v0.5.28-nq.1` only when it has none. So any upstream tag on
+the fork, `v0.1.0` as much as `v0.5.28`, makes an unpinned `orca plugin install michalchmura/orca-ensemble` (or
+`orca plugin update`) install upstream's code. The fork therefore carries no upstream tags at all; the 34 it inherited
+(`v0.1.0` to `v0.5.27`, same SHAs as upstream's) were deleted, and are listed in the pull request that removed them.
+The script adds the upstream remote with `--no-tags` (and sets it on an existing one), fetches named refspecs only,
+pushes only the release tag it made (with `push.followTags` off), and stops before step 1 (exit 6, an issue listing
+them) when the fork carries a non-fork stable tag, or a non-fork prerelease at or above its latest release; delete
+those with `git push origin :refs/tags/<tag>`. `tests/upstream-sync.test.ts` runs the script on throwaway repositories
+to check this. In a local clone, keep upstream's tags out with `git config remote.upstream.tagOpt --no-tags`, and never
+`git push --tags` to `origin`.
 
 A conflict, a failed check, a refused push or an outranking tag opens an issue labelled `upstream-sync` (or comments on the open one for
 the same upstream commit) and pushes nothing. The next successful run closes those issues.

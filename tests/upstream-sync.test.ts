@@ -87,7 +87,7 @@ describe("upstream-sync.sh", () => {
     expect(forkTags()).toEqual([]);
   }, 120_000);
 
-  it("stops (exit 6) when the fork already carries an upstream tag at or above its latest release", () => {
+  it("stops (exit 6) on any non-fork stable tag, whatever its version: Orca's installer prefers it to every prerelease", () => {
     git(fork, "tag", "v0.5.28-nq.1", "refs/heads/nq/main");
     git(upstream, "push", "-q", fork, "refs/tags/v0.5.27", "refs/tags/v0.5.28");
     const before = git(fork, "rev-parse", "refs/heads/nq/main");
@@ -96,8 +96,25 @@ describe("upstream-sync.sh", () => {
     expect(run.stdout).toContain("result=tags");
     const report = readFileSync(join(root, "report.md"), "utf8");
     expect(report).toContain("`git push origin :refs/tags/v0.5.28`");
-    expect(report).not.toContain("v0.5.27");
+    expect(report).toContain("`git push origin :refs/tags/v0.5.27`");
     expect(git(fork, "rev-parse", "refs/heads/nq/main")).toBe(before);
     expect(git(fork, "rev-parse", "refs/heads/main")).not.toBe(git(upstream, "rev-parse", "main"));
+  }, 120_000);
+
+  it("flags a non-fork prerelease only at or above the latest release, and a stable tag even before the first release", () => {
+    git(fork, "tag", "v0.5.28-nq.1", "refs/heads/nq/main");
+    git(fork, "tag", "v0.5.0-beta.1", "refs/heads/nq/main");
+    git(upstream, "push", "-q", fork, "refs/tags/v0.6.0-beta.1");
+    let run = sync();
+    expect(run.status, run.stdout + run.stderr).toBe(6);
+    const report = readFileSync(join(root, "report.md"), "utf8");
+    expect(report).toContain("`v0.6.0-beta.1`");
+    expect(report).not.toContain("v0.5.0-beta.1");
+    // No fork release yet: a stable upstream tag still outranks the first one.
+    for (const tag of ["v0.5.28-nq.1", "v0.5.0-beta.1", "v0.6.0-beta.1"]) git(fork, "tag", "-d", tag);
+    git(upstream, "push", "-q", fork, "refs/tags/v0.5.27");
+    run = sync({ DRY_RUN: "1" });
+    expect(run.status, run.stdout + run.stderr).toBe(6);
+    expect(readFileSync(join(root, "report.md"), "utf8")).toContain("`v0.5.27`");
   }, 120_000);
 });
