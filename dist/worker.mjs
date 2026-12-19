@@ -294,6 +294,31 @@ function resolvePiModel(model, known) {
   return { ok: false, error: "unknown", matches: near };
 }
 
+// src/shared/hosts.ts
+var LOCAL_HOST = "local";
+function isOwnHost(hostId) {
+  const id = hostId?.trim();
+  return !id || id === LOCAL_HOST;
+}
+function hostLabel(hostId) {
+  const at = hostId.indexOf(":");
+  const kind = at < 0 ? hostId : hostId.slice(0, at);
+  const name2 = at < 0 ? "" : hostId.slice(at + 1);
+  if (kind === "ssh") return name2 ? `the SSH host ${name2}` : "an SSH host";
+  if (kind === "runtime") return name2 ? `the remote Orca server ${name2}` : "a remote Orca server";
+  return `the host ${hostId}`;
+}
+function otherHostMessage(hostId) {
+  return `Ensemble runs teams only in workspaces on the machine it runs on, and this workspace is on ${hostLabel(hostId)}. From here the plugin can't write its team files or reach its agents there. Open a local workspace, or run Ensemble on that host itself (an Orca server that hosts plugins).`;
+}
+var OtherHostError = class extends Error {
+  constructor(hostId) {
+    super(otherHostMessage(hostId));
+    this.hostId = hostId;
+    this.name = "OtherHostError";
+  }
+};
+
 // src/worker/caller.ts
 import { AsyncLocalStorage } from "node:async_hooks";
 var callers = new AsyncLocalStorage();
@@ -8757,6 +8782,10 @@ function parseDirective(prompt) {
   const mode = words.length && isTeamMode(words.at(-1).toLowerCase()) ? words.pop().toLowerCase() : null;
   return { name: words.join(" "), mode, request: prompt.slice(match[0].length).trim() };
 }
+async function otherHost(deps, where) {
+  if (!deps.hostOf || !where.workspaceId && !where.path) return false;
+  return !!await deps.hostOf(where).catch(() => null);
+}
 function workspaceParts(workspaceId) {
   if (!workspaceId) return { projectId: null, path: null };
   const at = workspaceId.indexOf("::");
@@ -9014,6 +9043,7 @@ function takeHookHandled(launchId) {
 async function onAgentLaunch(deps, event) {
   const os = deps.platform ?? process.platform;
   if (os === "win32" && isWslPath(workspaceParts(event.workspaceId).path)) return event;
+  if (await otherHost(deps, { workspaceId: event.workspaceId })) return event;
   const bin = (os === "win32" ? win322 : posix2).join(deps.pluginRoot, "bin");
   const env = { ...withBinOnPath(event.env, bin, os), [ENV.socket]: deps.socket, [ENV.bin]: bin, [ENV.node]: deps.nodeBin };
   let tokens;
@@ -9149,6 +9179,7 @@ async function onAgentPrompt(deps, event, lookup) {
   if (!directive) return null;
   const place = await lookup(event.terminalId);
   if (!place || (deps.platform ?? process.platform) === "win32" && isWslPath(place.path)) return null;
+  if (await otherHost(deps, place)) return null;
   const made = await nativeLead(deps, { terminalId: event.terminalId, workspaceId: place.workspaceId, path: place.path, agent: event.agent ?? "claude", directive });
   if (!made) return null;
   await deps.store.setLead(made.session);
@@ -9480,6 +9511,35 @@ var OrcaAdapter = class _OrcaAdapter {
   async listWorkspaces() {
     const result = await this.orca.host.call("workspace.list", {});
     return result.workspaces;
+  }
+  hosts = null;
+  /**
+   * The host a workspace is on, when it is not the machine the plugin runs on (`ssh:…`, `runtime:…`); null when it is
+   * local or Orca doesn't say. Found by workspace id (`<projectId>::<path>` from hooks, or `workspace.list`'s id) or
+   * by path, from the workspace's row and its project's. Orca's lists are read at most every 15 s.
+   */
+  async hostOf(where) {
+    if (!where.workspaceId && !where.path) return null;
+    if (!this.hosts || Date.now() - this.hosts.at > 15e3) {
+      const read = Promise.all([
+        this.listWorkspaces().catch(() => []),
+        this.orca.host.call("project.list", {}).then((result) => result.projects ?? []).catch(() => [])
+      ]).then(([workspaces2, projects2]) => ({ workspaces: workspaces2 ?? [], projects: projects2 }));
+      this.hosts = { at: Date.now(), read };
+    }
+    const { workspaces, projects } = await this.hosts.read;
+    const id = where.workspaceId ?? null;
+    const split = id?.indexOf("::") ?? -1;
+    const idProject = id && split > 0 ? id.slice(0, split) : null;
+    const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
+    const remote = (host) => isOwnHost(host) ? null : host;
+    const projectHost = (projectId) => remote(projects.find((entry) => entry.id === projectId)?.hostId);
+    const byId = id ? workspaces.filter((entry) => entry.id === id) : [];
+    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path);
+    const ofProject = idProject ? byPath.filter((entry) => entry.projectId === idProject) : [];
+    const rows = byId.length ? byId : ofProject.length ? ofProject : byPath;
+    const hosts = rows.length ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject)) : idProject && projects.some((entry) => entry.id === idProject) ? [projectHost(idProject)] : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
+    return hosts.length && hosts.every((host) => host) ? hosts[0] : null;
   }
   async focusedWorkspace() {
     return this.orca.host.call("workspace.readContext", {});
@@ -13066,7 +13126,7 @@ function createApi(deps) {
       adapter.listWorkspaces().catch(() => [])
     ]);
     const views = [];
-    for (const project of list.filter((entry) => !entry.hidden && entry.hostId === "local")) {
+    for (const project of list.filter((entry) => !entry.hidden && isOwnHost(entry.hostId))) {
       const root = workspaces.find((workspace) => workspace.projectId === project.id && workspace.path === project.path)?.path ?? project.path;
       const files = await teamFiles(root);
       views.push({ id: project.id, name: project.name, path: project.path, kind: project.kind, hostId: project.hostId, teams: files.map((file) => ({ file: file.file, title: file.title, errors: file.errors, mode: file.team?.mode ?? null })) });
@@ -13109,6 +13169,7 @@ function createApi(deps) {
     const focusedPath = focusedRow?.path ?? (focusedId?.includes("::") ? focusedId.slice(focusedId.indexOf("::") + 2) : null);
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
+    const focusedHost = context ? await adapter.hostOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
     const leads = await Promise.all(store2.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
@@ -13124,6 +13185,7 @@ function createApi(deps) {
         projectPath: focusedProject?.path ?? null,
         projectName: focusedProject?.name ?? null,
         projectKind: focusedProject?.kind ?? null,
+        hostId: focusedHost,
         agents: agents.filter((row) => row.terminalId).map((row) => ({ terminalId: row.terminalId, title: row.title, agent: row.agent, state: row.state, role: store2.lead(row.terminalId) ? "lead" : store2.member(row.terminalId) ? "member" : null }))
       } : null,
       leads,
@@ -13159,8 +13221,13 @@ function createApi(deps) {
   function notInWsl(path) {
     if ((deps.platform ?? process.platform) === "win32" && isWslPath(path)) throw new Error("Agent teams can't run in a WSL workspace yet: its agents can't reach the plugin. Pick a Windows workspace.");
   }
+  async function onThisHost(path, workspaceId) {
+    notInWsl(path);
+    const host = await adapter.hostOf({ path, workspaceId });
+    if (host) throw new OtherHostError(host);
+  }
   async function start(input) {
-    notInWsl(input.newWorkspace && input.projectPath ? input.projectPath : input.workspacePath ?? input.projectPath);
+    await onThisHost(input.newWorkspace && input.projectPath ? input.projectPath : input.workspacePath ?? input.projectPath);
     const settings = await deps.settings();
     const picked = await resolveTeam(input.team);
     let team = picked.team;
@@ -13206,7 +13273,7 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
     return { terminalId, workspaceId: store2.lead(terminalId)?.workspaceId ?? null, path };
   }
   async function adopt(input) {
-    notInWsl(input.path);
+    await onThisHost(input.path, input.workspaceId);
     const settings = await deps.settings();
     const picked = await resolveTeam(input.team);
     let team = picked.team;
@@ -13284,7 +13351,7 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
     openTeamFile: async ({ root, file }) => openFileAt(root, file),
     /** Starts a planner agent that reads the project and writes a team file, opened in the team editor when done. */
     planTeam: async ({ root, goal, name: name2, language, agent, model }) => {
-      notInWsl(root);
+      await onThisHost(root);
       const settings = await deps.settings();
       const lang = toLanguage(language, settings.language === "auto" ? languageFromLocale(deps.locale()) : settings.language);
       let file = `${TEAMS_DIR}/${teamFileName(name2 || "team")}`;
@@ -13298,6 +13365,7 @@ ${prompt}`, focus: false });
       return { terminalId, file };
     },
     createTeam: async ({ root, name: name2, presetId }) => {
+      await onThisHost(root);
       const preset = presetId ? (await readPresets(orca2)).find((entry) => entry.id === presetId) : void 0;
       const team = preset ? { ...structuredClone(preset.team), name: name2.trim() || teamTitle(preset.team), preset: { id: preset.id, name: teamTitle(preset.team) } } : { ...blankTeam(name2.trim()), language: void 0 };
       const file = await saveTeamFile(root, team);
@@ -13340,7 +13408,10 @@ ${prompt}`, focus: false });
       const checked = checkTeam(team);
       return checked.ok ? { ok: true, team: checked.team } : { ok: false, errors: checked.errors };
     },
-    saveTeam: async ({ root, team, file }) => ({ file: await saveTeamFile(root, team, file) }),
+    saveTeam: async ({ root, team, file }) => {
+      await onThisHost(root);
+      return { file: await saveTeamFile(root, team, file) };
+    },
     teamFiles: async ({ root }) => teamFiles(root),
     presets: async () => readPresets(orca2),
     savePreset: async ({ preset }) => {
@@ -14042,7 +14113,8 @@ async function activate(orca2) {
       const value = await settings();
       return { directive: value.directive, defaultTeam: value.defaultTeam, language: value.language };
     },
-    locale: () => locale
+    locale: () => locale,
+    hostOf: (where) => adapter.hostOf(where)
   };
   orca2.hooks.on("agent.launch.before", async (event, next) => next(await onAgentLaunch(hookDeps, event).catch((error2) => {
     orca2.log(`launch hook: ${String(error2)}`);

@@ -635,6 +635,7 @@ export const STRINGS = {
     "create": "Create"
    },
    "problems": "Setup problems",
+   "otherHost": "This workspace is on {{host}}. Ensemble runs teams only in workspaces on the machine it runs on, so starting and editing teams is off here. Open a local workspace, or run Ensemble on that host (an Orca server that hosts plugins).",
    "loading": "Loading…",
    "error": "Something went wrong: {{error}}",
    "retry": "Retry"
@@ -1272,6 +1273,7 @@ export const STRINGS = {
     "create": "创建"
    },
    "problems": "配置问题",
+   "otherHost": "此工作区位于 {{host}}。Ensemble 只能在它所运行的机器上的工作区里运行团队，所以这里不能启动或编辑团队。请打开本地工作区，或在那台主机上运行 Ensemble（托管插件的 Orca 服务器）。",
    "loading": "加载中…",
    "error": "出错了：{{error}}",
    "retry": "重试"
@@ -1912,6 +1914,7 @@ export const STRINGS = {
     "create": "建立"
    },
    "problems": "設定問題",
+   "otherHost": "這個工作區位於 {{host}}。Ensemble 只能在它所執行的電腦上的工作區裡執行團隊，所以這裡不能啟動或編輯團隊。請開啟本機工作區，或在那台主機上執行 Ensemble（代管外掛的 Orca 伺服器）。",
    "loading": "載入中…",
    "error": "發生錯誤：{{error}}",
    "retry": "重試"

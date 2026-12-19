@@ -11,6 +11,7 @@ import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { CHAT_HANDLE_PREFIX, chatHandleFromPaneKey, chatSessionId, isChatHandle, parseOmpModels, parsePiModels, type Surface } from "../shared/agents";
 import { commandLineTooLong, orcaCliName } from "../shared/paths";
+import { isOwnHost } from "../shared/hosts";
 import { callerIs } from "./caller";
 import { clearLaunchAttempt, setLaunchAttempt, takeAppliedOpenCodeProfile, takeHookHandled, takeHookLaunchNote, warmOpenCode } from "./hooks";
 
@@ -473,6 +474,43 @@ export class OrcaAdapter {
   async listWorkspaces(): Promise<WorkspaceRow[]> {
     const result = await this.orca.host.call<{ workspaces: WorkspaceRow[] }>("workspace.list", {});
     return result.workspaces;
+  }
+
+  private hosts: { at: number; read: Promise<{ workspaces: WorkspaceRow[]; projects: { id: string; path: string; hostId?: string | null }[] }> } | null = null;
+
+  /**
+   * The host a workspace is on, when it is not the machine the plugin runs on (`ssh:…`, `runtime:…`); null when it is
+   * local or Orca doesn't say. Found by workspace id (`<projectId>::<path>` from hooks, or `workspace.list`'s id) or
+   * by path, from the workspace's row and its project's. Orca's lists are read at most every 15 s.
+   */
+  async hostOf(where: { workspaceId?: string | null; path?: string | null }): Promise<string | null> {
+    if (!where.workspaceId && !where.path) return null;
+    if (!this.hosts || Date.now() - this.hosts.at > 15_000) {
+      const read = Promise.all([
+        this.listWorkspaces().catch(() => [] as WorkspaceRow[]),
+        this.orca.host.call<{ projects: { id: string; path: string; hostId?: string | null }[] }>("project.list", {}).then((result) => result.projects ?? []).catch(() => []),
+      ]).then(([workspaces, projects]) => ({ workspaces: workspaces ?? [], projects }));
+      this.hosts = { at: Date.now(), read };
+    }
+    const { workspaces, projects } = await this.hosts.read;
+    const id = where.workspaceId ?? null;
+    const split = id?.indexOf("::") ?? -1;
+    const idProject = id && split > 0 ? id.slice(0, split) : null;
+    const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
+    const remote = (host: string | null | undefined) => (isOwnHost(host) ? null : host!);
+    const projectHost = (projectId: string | null | undefined) => remote(projects.find((entry) => entry.id === projectId)?.hostId);
+    // The same path can be a local workspace and one on an SSH host (`/home/me/repo` on two Linux machines): by path,
+    // it is another host's only when every match is.
+    const byId = id ? workspaces.filter((entry) => entry.id === id) : [];
+    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path);
+    const ofProject = idProject ? byPath.filter((entry) => entry.projectId === idProject) : [];
+    const rows = byId.length ? byId : ofProject.length ? ofProject : byPath;
+    const hosts = rows.length
+      ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject))
+      : idProject && projects.some((entry) => entry.id === idProject)
+      ? [projectHost(idProject)]
+      : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
+    return hosts.length && hosts.every((host) => host) ? hosts[0]! : null;
   }
 
   async focusedWorkspace(): Promise<{ workspaceId?: string; branch: string; displayName: string; terminals: { id: string; title?: string }[] } | null> {

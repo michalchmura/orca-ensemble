@@ -67,13 +67,16 @@ function App() {
   const [selected, setSelected] = useState<string | null>(null);
   const [editingPreset, setEditingPreset] = useState<Preset | null>(null);
   const focusedPath = state?.focused?.path ?? null;
+  // A workspace on another host (SSH, a remote Orca server): teams can't start or be edited there from this plugin.
+  const remote = state?.focused?.hostId ?? null;
+  const shown: Tab = remote ? "session" : tab;
   const here = useMemo(() => (state?.leads ?? []).filter((lead) => lead.path === focusedPath), [state, focusedPath]);
   // A workspace without a session opens on Start.
   const opened = useRef(false);
   useEffect(() => {
     if (!state || opened.current) return;
     opened.current = true;
-    if (!here.length && !state.leads.some((lead) => !lead.ended)) setTab("start");
+    if (!here.length && !state.leads.some((lead) => !lead.ended) && !state.focused?.hostId) setTab("start");
   }, [state, here]);
 
   if (!state) {
@@ -114,14 +117,18 @@ function App() {
         </div>
         <Segmented<Tab>
           stretch
-          value={tab}
+          value={shown}
           onChange={setTab}
           options={[
             { value: "session", label: <span className="row" style={{ "--gap": "5px", justifyContent: "center" } as React.CSSProperties}>{t("app.tabs.session")}{state.leads.some((lead) => lead.pendingBrief && !lead.pendingBrief.confirmed && !lead.ended) ? <span className="dot live" style={{ "--tone": "var(--c-brief)" } as React.CSSProperties} /> : null}</span> },
-            { value: "start", label: t("app.tabs.start") },
-            { value: "teams", label: t("app.tabs.teams") },
+            ...(remote ? [] : [{ value: "start" as const, label: t("app.tabs.start") }, { value: "teams" as const, label: t("app.tabs.teams") }]),
           ]}
         />
+        {remote ? (
+          <div className="callout small" role="status" style={{ "--tone": "var(--warn)" } as React.CSSProperties}>
+            {t("app.otherHost", { host: remote })}
+          </div>
+        ) : null}
         {state.pluginReady.problems.length ? (
           <div className="callout small" style={{ "--tone": "var(--bad)" } as React.CSSProperties}>
             <div className="strong">{t("app.problems")}</div>
@@ -130,9 +137,9 @@ function App() {
         ) : null}
       </div>
       <div className="pad">
-        {tab === "session" ? <SessionTab state={state} selected={selected} onSelect={setSelected} onStart={() => setTab("start")} refresh={refresh} /> : null}
-        {tab === "start" ? <StartTab state={state} onStarted={(terminalId) => { setSelected(terminalId); setTab("session"); refresh(); }} /> : null}
-        {tab === "teams" ? <TeamsTab state={state} refresh={refresh} onEditPreset={setEditingPreset} /> : null}
+        {shown === "session" ? <SessionTab state={state} selected={selected} onSelect={setSelected} onStart={() => setTab("start")} refresh={refresh} /> : null}
+        {shown === "start" ? <StartTab state={state} onStarted={(terminalId) => { setSelected(terminalId); setTab("session"); refresh(); }} /> : null}
+        {shown === "teams" ? <TeamsTab state={state} refresh={refresh} onEditPreset={setEditingPreset} /> : null}
       </div>
     </div>
   );

@@ -96,8 +96,16 @@ export interface HookDeps {
   locale(): string;
   /** The platform the worker and its agents run on; the worker's own unless a test sets it. */
   platform?: NodeJS.Platform;
+  /** The host a workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`), else null. */
+  hostOf?: (where: { workspaceId?: string | null; path?: string | null }) => Promise<string | null>;
   /** Seeds an OpenCode 2 session within the launch hook's budget; returns the session id (or details), or null to continue without it. */
   seedOpenCodeSession?: (input: { executable: string; cwd: string | null; env: Record<string, string>; prompt: string; model?: string; effort?: string; openCodeAgent?: string; timeoutMs?: number }) => Promise<OpenCodeSeedResult>;
+}
+
+/** Whether a workspace is on another host than the plugin's; a failed lookup counts as this host, as before. */
+async function otherHost(deps: HookDeps, where: { workspaceId?: string | null; path?: string | null }): Promise<boolean> {
+  if (!deps.hostOf || (!where.workspaceId && !where.path)) return false;
+  return !!(await deps.hostOf(where).catch(() => null));
 }
 
 /** A workspace id from a hook (`<projectId>::<path>`) as its parts. */
@@ -428,6 +436,8 @@ export async function onAgentLaunch(deps: HookDeps, event: { agent: string; work
   const os = deps.platform ?? process.platform;
   // A launch in WSL stays exactly as it is, as Orca's plugin guide asks: the desktop's paths and pipe mean nothing there.
   if (os === "win32" && isWslPath(workspaceParts(event.workspaceId).path)) return event;
+  // So does a launch on another host (SSH, a remote Orca server): this plugin's folder and socket are not there.
+  if (await otherHost(deps, { workspaceId: event.workspaceId })) return event;
   const bin = (os === "win32" ? win32 : posix).join(deps.pluginRoot, "bin");
   const env = { ...withBinOnPath(event.env, bin, os), [ENV.socket]: deps.socket, [ENV.bin]: bin, [ENV.node]: deps.nodeBin };
   let tokens: ShellWord[];
@@ -577,6 +587,8 @@ export async function onAgentPrompt(deps: HookDeps, event: { agent: string | nul
   const place = await lookup(event.terminalId);
   // An agent in WSL has no `agent-team` (its launch was left alone), so it can't lead a team.
   if (!place || ((deps.platform ?? process.platform) === "win32" && isWslPath(place.path))) return null;
+  // Nor can one on another host, whose launch was left alone too.
+  if (await otherHost(deps, place)) return null;
   const made = await nativeLead(deps, { terminalId: event.terminalId, workspaceId: place.workspaceId, path: place.path, agent: event.agent ?? "claude", directive });
   if (!made) return null;
   await deps.store.setLead(made.session);

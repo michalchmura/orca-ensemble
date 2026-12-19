@@ -18,6 +18,7 @@ import { readPresets, saveTeamFile, teamFiles, teamOfLead, writePresets } from "
 import { modelChoices } from "./model-choices";
 import { baseName, isWslPath } from "../shared/paths";
 import { OrcaModels } from "./orca-models";
+import { isOwnHost, OtherHostError } from "../shared/hosts";
 
 export interface ApiDeps {
   /** An agent's state, events first, then a probe of its terminal. */
@@ -157,7 +158,7 @@ export function createApi(deps: ApiDeps) {
       adapter.listWorkspaces().catch(() => []),
     ]);
     const views: ProjectView[] = [];
-    for (const project of list.filter((entry) => !entry.hidden && entry.hostId === "local")) {
+    for (const project of list.filter((entry) => !entry.hidden && isOwnHost(entry.hostId))) {
       // Team files come from the project's main checkout.
       const root = workspaces.find((workspace) => workspace.projectId === project.id && workspace.path === project.path)?.path ?? project.path;
       const files = await teamFiles(root);
@@ -206,6 +207,7 @@ export function createApi(deps: ApiDeps) {
     const focusedPath = focusedRow?.path ?? (focusedId?.includes("::") ? focusedId.slice(focusedId.indexOf("::") + 2) : null);
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
+    const focusedHost = context ? await adapter.hostOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
     const leads = await Promise.all(store.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
@@ -221,6 +223,7 @@ export function createApi(deps: ApiDeps) {
         projectPath: focusedProject?.path ?? null,
         projectName: focusedProject?.name ?? null,
         projectKind: focusedProject?.kind ?? null,
+        hostId: focusedHost,
         agents: agents.filter((row) => row.terminalId).map((row) => ({ terminalId: row.terminalId!, title: row.title, agent: row.agent, state: row.state, role: store.lead(row.terminalId) ? "lead" : store.member(row.terminalId) ? "member" : null })),
       } : null,
       leads,
@@ -272,10 +275,21 @@ export function createApi(deps: ApiDeps) {
     if ((deps.platform ?? process.platform) === "win32" && isWslPath(path)) throw new Error("Agent teams can't run in a WSL workspace yet: its agents can't reach the plugin. Pick a Windows workspace.");
   }
 
+  /**
+   * Refuses a workspace on another host (SSH, a remote Orca server): the plugin runs beside the Orca that serves it, so
+   * it can't write team files there or be reached by agents there. A plugin hosted on that server itself sees the
+   * server's workspaces as local and goes on.
+   */
+  async function onThisHost(path: string | null | undefined, workspaceId?: string | null): Promise<void> {
+    notInWsl(path);
+    const host = await adapter.hostOf({ path, workspaceId });
+    if (host) throw new OtherHostError(host);
+  }
+
   /** Starts a lead in a workspace (existing, or a new worktree of a project) on a team, with the user's request. */
   async function start(input: StartInput): Promise<{ terminalId: string; workspaceId: string | null; path: string }> {
     // Where the lead will run: a new worktree of the project, else the workspace (or the project) named.
-    notInWsl(input.newWorkspace && input.projectPath ? input.projectPath : (input.workspacePath ?? input.projectPath));
+    await onThisHost(input.newWorkspace && input.projectPath ? input.projectPath : (input.workspacePath ?? input.projectPath));
     const settings = await deps.settings();
     const picked = await resolveTeam(input.team);
     let team = picked.team;
@@ -319,7 +333,7 @@ export function createApi(deps: ApiDeps) {
 
   /** Makes an agent already running in the focused workspace a team's lead. */
   async function adopt(input: { terminalId: string; workspaceId: string | null; path: string; team: StartInput["team"]; mode?: TeamMode; language?: PromptLanguage }): Promise<{ ok: true }> {
-    notInWsl(input.path);
+    await onThisHost(input.path, input.workspaceId);
     const settings = await deps.settings();
     const picked = await resolveTeam(input.team);
     let team = picked.team;
@@ -405,7 +419,7 @@ export function createApi(deps: ApiDeps) {
     openTeamFile: async ({ root, file }: { root: string; file: string }) => openFileAt(root, file),
     /** Starts a planner agent that reads the project and writes a team file, opened in the team editor when done. */
     planTeam: async ({ root, goal, name, language, agent, model }: { root: string; goal: string; name: string; language?: PromptLanguage; agent?: string; model?: string }) => {
-      notInWsl(root);
+      await onThisHost(root);
       const settings = await deps.settings();
       const lang = toLanguage(language, settings.language === "auto" ? languageFromLocale(deps.locale()) : settings.language);
       let file = `${TEAMS_DIR}/${teamFileName(name || "team")}`;
@@ -418,6 +432,7 @@ export function createApi(deps: ApiDeps) {
       return { terminalId, file };
     },
     createTeam: async ({ root, name, presetId }: { root: string; name: string; presetId?: string }) => {
+      await onThisHost(root);
       const preset = presetId ? (await readPresets(orca)).find((entry) => entry.id === presetId) : undefined;
       const team: Team = preset ? { ...structuredClone(preset.team), name: name.trim() || teamTitle(preset.team), preset: { id: preset.id, name: teamTitle(preset.team) } } : { ...blankTeam(name.trim()), language: undefined };
       const file = await saveTeamFile(root, team);
@@ -461,7 +476,10 @@ export function createApi(deps: ApiDeps) {
       const checked = checkTeam(team);
       return checked.ok ? { ok: true as const, team: checked.team } : { ok: false as const, errors: checked.errors };
     },
-    saveTeam: async ({ root, team, file }: { root: string; team: Team; file?: string }) => ({ file: await saveTeamFile(root, team, file) }),
+    saveTeam: async ({ root, team, file }: { root: string; team: Team; file?: string }) => {
+      await onThisHost(root);
+      return { file: await saveTeamFile(root, team, file) };
+    },
     teamFiles: async ({ root }: { root: string }) => teamFiles(root),
     presets: async () => readPresets(orca),
     savePreset: async ({ preset }: { preset: { id?: string; team: Team } }) => {
