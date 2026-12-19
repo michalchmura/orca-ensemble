@@ -12,6 +12,7 @@ import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { CHAT_HANDLE_PREFIX, chatHandleFromPaneKey, chatSessionId, isChatHandle, parseOmpModels, parsePiModels, type Surface } from "../shared/agents";
 import { commandLineTooLong, orcaCliName } from "../shared/paths";
 import { isOwnHost } from "../shared/hosts";
+import { botListings, type BotListing } from "../shared/bots";
 import { callerIs } from "./caller";
 import { clearLaunchAttempt, setLaunchAttempt, takeAppliedOpenCodeProfile, takeHookHandled, takeHookLaunchNote, warmOpenCode } from "./hooks";
 
@@ -533,6 +534,16 @@ export class OrcaAdapter {
       ? [projectHost(idProject)]
       : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
     return hosts.length && hosts.every((host) => host) ? hosts[0]! : null;
+  }
+
+  private bots: { at: number; read: Promise<BotListing[]> } | null = null;
+
+  /** The bot `orca bot list` lists under this name (a bot chat's context names its bot), at most every 60 s; null when none does or the CLI can't tell. */
+  async botNamed(name: string | null | undefined): Promise<BotListing | null> {
+    if (!name) return null;
+    if (!this.bots || Date.now() - this.bots.at > 60_000) this.bots = { at: Date.now(), read: this.runCli(["bot", "list"], 15_000).then(botListings).catch(() => []) };
+    const wanted = name.trim().toLowerCase();
+    return (await this.bots.read).find((bot) => bot.name.trim().toLowerCase() === wanted) ?? null;
   }
 
   async focusedWorkspace(): Promise<{ workspaceId?: string; branch: string; displayName: string; terminals: { id: string; title?: string }[] } | null> {

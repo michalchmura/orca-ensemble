@@ -319,6 +319,38 @@ var OtherHostError = class extends Error {
   }
 };
 
+// src/shared/bots.ts
+function isBotHomePath(path) {
+  if (!path) return false;
+  return /(^|[\\/])\.orca[\\/]bots([\\/]|$)/.test(path);
+}
+var BOT_HOME_MESSAGE = "This folder is an Orca bot's home: it holds the bot's notes only, so Ensemble doesn't put team files there or start a lead in it. Run the team in a project instead: `orca-ensemble start <project path> --worktree <name> \"<request>\"` (`orca-ensemble projects` lists them).";
+var BotHomeError = class extends Error {
+  constructor() {
+    super(BOT_HOME_MESSAGE);
+    this.name = "BotHomeError";
+  }
+};
+function botListings(result) {
+  const out = [];
+  const take = (rows, on) => {
+    if (!Array.isArray(rows)) return;
+    for (const row of rows) {
+      if (row && typeof row.id === "string" && typeof row.name === "string") out.push({ id: row.id, name: row.name, on });
+    }
+  };
+  if (!result || typeof result !== "object") return out;
+  const record = result;
+  take(record.bots, null);
+  for (const [key2, value] of Object.entries(record)) {
+    if (key2 === "bots" || !Array.isArray(value)) continue;
+    for (const entry of value) {
+      if (entry && Array.isArray(entry.bots)) take(entry.bots, typeof entry.name === "string" ? entry.name : "another computer");
+    }
+  }
+  return out;
+}
+
 // src/worker/caller.ts
 import { AsyncLocalStorage } from "node:async_hooks";
 var callers = new AsyncLocalStorage();
@@ -9559,6 +9591,14 @@ var OrcaAdapter = class _OrcaAdapter {
     const hosts = rows.length ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject)) : idProject && projects.some((entry) => entry.id === idProject) ? [projectHost(idProject)] : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
     return hosts.length && hosts.every((host) => host) ? hosts[0] : null;
   }
+  bots = null;
+  /** The bot `orca bot list` lists under this name (a bot chat's context names its bot), at most every 60 s; null when none does or the CLI can't tell. */
+  async botNamed(name2) {
+    if (!name2) return null;
+    if (!this.bots || Date.now() - this.bots.at > 6e4) this.bots = { at: Date.now(), read: this.runCli(["bot", "list"], 15e3).then(botListings).catch(() => []) };
+    const wanted = name2.trim().toLowerCase();
+    return (await this.bots.read).find((bot) => bot.name.trim().toLowerCase() === wanted) ?? null;
+  }
   async focusedWorkspace() {
     return this.orca.host.call("workspace.readContext", {});
   }
@@ -13188,6 +13228,10 @@ function createApi(deps) {
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
     const focusedHost = context ? await adapter.hostOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
+    const botHome = isBotHomePath(focusedPath);
+    const resolved = !!focusedPath && !botHome;
+    const bot = context && !resolved ? await adapter.botNamed(context.displayName).catch(() => null) : null;
+    const place = resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
     const leads = await Promise.all(store2.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
@@ -13204,6 +13248,8 @@ function createApi(deps) {
         projectName: focusedProject?.name ?? null,
         projectKind: focusedProject?.kind ?? null,
         hostId: focusedHost,
+        place,
+        bot: place === "bot" ? { name: bot?.name ?? context.displayName, on: bot?.on ?? null } : null,
         agents: agents.filter((row) => row.terminalId).map((row) => ({ terminalId: row.terminalId, title: row.title, agent: row.agent, state: row.state, role: store2.lead(row.terminalId) ? "lead" : store2.member(row.terminalId) ? "member" : null }))
       } : null,
       leads,
@@ -13241,6 +13287,7 @@ function createApi(deps) {
   }
   async function onThisHost(path, workspaceId) {
     notInWsl(path);
+    if (isBotHomePath(path)) throw new BotHomeError();
     const host = await adapter.hostOf({ path, workspaceId });
     if (host) throw new OtherHostError(host);
   }
@@ -13475,6 +13522,39 @@ ${prompt}`, focus: false });
 
 // src/worker/client.ts
 import { realpathSync } from "node:fs";
+
+// src/shared/bot-skill.ts
+var BOT_SKILL = `---
+name: ensemble
+description: Run a request with an Ensemble agent team (a lead plus members on their own agents and models) in one of your owner's Orca projects. Use when the owner asks for a team, several agents, or a bigger build you should hand off rather than do yourself in this chat.
+---
+
+# Running an Ensemble team from a bot chat
+
+Your home folder is for your notes only: Ensemble never puts team files there or starts a lead in it. A team always
+runs in one of your owner's projects, on the computer you run on.
+
+The \`orca-ensemble\` command reaches the Ensemble plugin of the Orca on this computer. If it is missing, ask your owner to
+upgrade Ensemble (0.5.28-nq.2 or later installs it in ~/.local/bin), or run the copy in the plugin's \`bin/\` folder.
+
+1. Pick the project. Run \`orca-ensemble projects\`: it lists the projects Orca knows, their team files and the presets.
+   If your owner didn't name the project, ask; never guess one, and never use your home folder.
+2. Start the team in a new worktree, so the work never lands in the main checkout:
+
+       orca-ensemble start <project path> --worktree <short-name> "<the request, with what a good result is>"
+
+   Add \`--team <name>\` or \`--preset <name>\` to pick a team. Without either, the project's only team is used, else the
+   "Default team" setting, else the built-in default team (a Claude lead that picks the mode itself).
+3. Follow it: \`orca-ensemble wait <lead>\` until the lead stops working. In team mode the lead first asks questions and
+   records a brief: pass its questions to your owner, answer with \`orca-ensemble say <lead> "<answer>"\`, and only run
+   \`orca-ensemble confirm <lead>\` once your owner agreed to the brief.
+4. Report: \`orca-ensemble report <lead>\` gives the brief, the tasks and what each member did; tell your owner, with the
+   worktree's path. \`orca-ensemble end <lead>\` when the work is done.
+
+Keep the lead's id in your notes while the session runs, so another chat can pick it up (\`orca-ensemble sessions\`).
+`;
+
+// src/worker/client.ts
 var CLIENT_BIN = "orca-ensemble";
 var VALUED = /* @__PURE__ */ new Set(["team", "preset", "mode", "language", "worktree", "timeout"]);
 function parseArgs(input) {
@@ -13515,7 +13595,8 @@ var CLIENT_HELP = `${CLIENT_BIN}: run tasks with an Ensemble agent team in Orca,
                                   "Default team" setting
       --mode auto|team|delegation|none   this session's mode (default: the team's)
       --language zh|zh-Hant|en    the agents' language (default: the team's, else Orca's)
-      --worktree <name>           run in a new worktree of the project instead of <path> itself
+      --worktree <name>           run in a new worktree of the project instead of <path> itself (recommended
+                                  for bots and other agents: the work stays off the main checkout)
       --wait [seconds]            then wait as \`wait\` does
   ${CLIENT_BIN} sessions                         Team sessions and their state
   ${CLIENT_BIN} status <lead>                    A session: mode, run, members, pending brief, the lead's last reply
@@ -13526,9 +13607,14 @@ var CLIENT_HELP = `${CLIENT_BIN}: run tasks with an Ensemble agent team in Orca,
   ${CLIENT_BIN} mode <lead> <auto|team|delegation|none>   Switch the session's mode (until auto has chosen)
   ${CLIENT_BIN} report <lead|run> [--open]       The run: brief, tasks, members and their results; --open shows it in Orca
   ${CLIENT_BIN} end <lead>                       End the session and close active runs (agent tabs stay open)
+  ${CLIENT_BIN} skill                            The how-to for an Orca bot, as a SKILL.md: keep it in the bot's
+                                                 skills/ensemble/ folder
 
   Add --json to any command for JSON. <path> is a project or workspace folder Orca knows; <lead> is the id \`start\`
-  printed (a prefix is enough).
+  printed (a prefix is enough). With no --team or --preset, and no single team file or "Default team" setting, a
+  session runs on the built-in default team: a Claude lead that picks the mode itself.
+
+From an Orca bot: a bot's home folder holds its notes only and is never a <path>; start in a project, with --worktree.
 
 A typical run, for an agent driving it:
   ${CLIENT_BIN} start ~/code/app --team web "Add a dark mode toggle to the settings page" --wait
@@ -13536,6 +13622,7 @@ A typical run, for an agent driving it:
   # team mode: the lead first asks questions and records a brief; answer with \`say\`, confirm with \`confirm\`
   ${CLIENT_BIN} wait <lead>        # until the lead reports
   ${CLIENT_BIN} report <lead>      # what each member did`;
+var DEFAULT_TEAM_NAME = "Default team";
 function pickPreset(presets, given) {
   const key2 = given.trim().toLowerCase();
   const exact = presets.find((entry) => entry.id === given.trim()) ?? presets.find((entry) => teamTitle(entry.team).toLowerCase() === key2);
@@ -13688,6 +13775,8 @@ async function handleClient(request, deps) {
       if (state.presets.length) lines.push("", "Presets:", ...state.presets.map((preset) => `  ${teamTitle(preset.team)} (${preset.id}) · ${preset.team.mode}`));
       return ok2(lines.length ? lines : ["Orca has no projects yet."], { projects: state.projects, presets: state.presets.map((preset) => ({ id: preset.id, name: teamTitle(preset.team), mode: preset.team.mode })) });
     }
+    case "skill":
+      return ok2([BOT_SKILL], { skill: BOT_SKILL });
     case "presets": {
       const { presets } = await api.state();
       return ok2(presets.length ? presets.map(presetLine) : ["No presets yet. Save a team as a preset from the team editor."], {
@@ -13716,32 +13805,36 @@ async function handleClient(request, deps) {
       if (presetWanted && flags.team !== void 0) return fail2("Give --team or --preset, not both.");
       let file;
       let preset;
+      let fallback = false;
       if (presetWanted) {
         const picked = pickPreset(state.presets, presetWanted);
         if (typeof picked === "string") return fail2(picked);
         preset = picked;
       } else {
         const wanted = text(flags.team) ?? (project.teams.length === 1 ? project.teams[0].file : state.settings.defaultTeam || void 0);
-        if (!wanted) return fail2(`${project.name} has ${project.teams.length ? `${project.teams.length} teams` : "no team file"}: name one with --team (${project.teams.map((team) => team.title).join(", ") || "none"}) or a preset with --preset (${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}).`);
-        const key2 = wanted.toLowerCase();
-        file = project.teams.find((team) => team.file === wanted || team.title.toLowerCase() === key2 || team.file.toLowerCase().endsWith(`/${key2}.team.json`));
-        if (!file) {
-          const picked = pickPreset(state.presets, wanted);
-          preset = typeof picked === "string" ? void 0 : picked;
+        if (!wanted && !project.teams.length && !state.presets.length) fallback = true;
+        else if (!wanted) return fail2(`${project.name} has ${project.teams.length ? `${project.teams.length} teams` : "no team file"}: name one with --team (${project.teams.map((team) => team.title).join(", ") || "none"}) or a preset with --preset (${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}).`);
+        if (wanted) {
+          const key2 = wanted.toLowerCase();
+          file = project.teams.find((team) => team.file === wanted || team.title.toLowerCase() === key2 || team.file.toLowerCase().endsWith(`/${key2}.team.json`));
+          if (!file) {
+            const picked = pickPreset(state.presets, wanted);
+            preset = typeof picked === "string" ? void 0 : picked;
+          }
         }
-        if (!file && !preset) return fail2(`No team or preset "${wanted}" for ${project.name}. Teams: ${project.teams.map((team) => team.title).join(", ") || "none"}; presets: ${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}.`);
+        if (!fallback && !file && !preset) return fail2(`No team or preset "${wanted}" for ${project.name}. Teams: ${project.teams.map((team) => team.title).join(", ") || "none"}; presets: ${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}.`);
       }
       if (file?.errors.length) return fail2(`The team file ${file.file} has problems: ${file.errors.join("; ")}`);
       const worktree = text(flags.worktree);
       const input = {
         ...worktree ? { projectPath: project.path, newWorkspace: { name: worktree } } : { workspacePath: path },
-        team: file ? { kind: "file", file: file.file, root: project.path } : { kind: "preset", presetId: preset.id },
+        team: file ? { kind: "file", file: file.file, root: project.path } : preset ? { kind: "preset", presetId: preset.id } : { kind: "inline", team: blankTeam(DEFAULT_TEAM_NAME) },
         request: requestText,
         ...mode ? { mode } : {},
         ...language ? { language } : {}
       };
       const started = await api.start(input);
-      const head = [`Started ${file ? `the team ${file.title}` : `the preset ${teamTitle(preset.team)}`} in ${started.path}.`, `Lead: ${started.terminalId}`];
+      const head = [`Started ${file ? `the team ${file.title}` : preset ? `the preset ${teamTitle(preset.team)}` : `the built-in default team (a Claude lead that picks the mode; ${project.name} has no team file or preset yet)`} in ${started.path}.`, `Lead: ${started.terminalId}`];
       if (flags.wait) {
         const waited = await waitFor(started.terminalId, Number(text(flags.wait) ?? 540) || 540);
         return { ...waited, text: [...head, "", waited.text].join("\n"), data: { started, ...waited.data } };
@@ -13821,6 +13914,26 @@ function writeCurrent(home2, info) {
 `, { mode: 384 });
   renameSync(temporary, file);
 }
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error2) {
+    return error2.code === "EPERM";
+  }
+}
+function reclaimCurrent(home2, info, alive = pidAlive) {
+  let recorded = null;
+  try {
+    const pid = JSON.parse(readFileSync3(currentFile(home2), "utf8")).pid;
+    recorded = typeof pid === "number" ? pid : null;
+  } catch {
+    recorded = null;
+  }
+  if (recorded === info.pid || recorded !== null && alive(recorded)) return false;
+  writeCurrent(home2, info);
+  return true;
+}
 function removeCurrent(home2, pid) {
   try {
     const file = currentFile(home2);
@@ -13871,6 +13984,10 @@ function installClientCommand(home2) {
   writeFileSync(path, CLIENT_SCRIPT, { mode: 493 });
   chmodSync(path, 493);
   return path;
+}
+function installClientCommandIfFree(home2) {
+  const path = join8(home2, ".local", "bin", CLIENT_BIN);
+  return mayWriteShim(path) ? installClientCommand(home2) : null;
 }
 function mayWriteShim(path) {
   let stat2;
@@ -14062,6 +14179,7 @@ async function activate(orca2) {
     try {
       teamShim = installAgentTeamCommand(homedir5(), teamBin);
       if (!teamShim) orca2.log(`leaving ${join10(homedir5(), ".local", "bin", TEAM_BIN)} alone: it is not the Ensemble plugin's shim, so chats use the full path`);
+      if (!installClientCommandIfFree(homedir5())) orca2.log(`leaving ${join10(homedir5(), ".local", "bin", CLIENT_BIN)} alone: it is not the Ensemble plugin's shim`);
     } catch (error2) {
       orca2.log(`installing agent-team in ~/.local/bin: ${String(error2)}`);
     }
@@ -14192,10 +14310,20 @@ async function activate(orca2) {
   const ownSocket = socketPath(pluginRoot);
   const server = serveShim(ownSocket, serve, log);
   const bridges = [...new Set(earlier.map((root) => socketPath(root)))].filter((path) => path !== ownSocket).map((path) => serveShim(path, serve, log, { takeOver: false }));
+  const current = { socket: socketPath(pluginRoot), pluginRoot, node: process.execPath, pid: process.pid };
   try {
-    writeCurrent(homedir5(), { socket: socketPath(pluginRoot), pluginRoot, node: process.execPath, pid: process.pid });
+    writeCurrent(homedir5(), current);
   } catch {
   }
+  const reclaim = setInterval(() => {
+    try {
+      if (!reclaimCurrent(homedir5(), current)) return;
+      orca2.log("current.json named a plugin process that is gone: it names this one again");
+      if (process.platform !== "win32") installAgentTeamCommand(homedir5(), teamBin);
+    } catch {
+    }
+  }, 6e4);
+  reclaim.unref?.();
   const stopSweep = startSweep();
   const missingLeads = /* @__PURE__ */ new Set();
   let checkingLiveness = false;
@@ -14225,6 +14353,7 @@ async function activate(orca2) {
   deactivateHandlers.push(() => {
     stopSweep();
     clearInterval(liveness);
+    clearInterval(reclaim);
     server.close();
     for (const bridge of bridges) bridge.close();
     removeCurrent(homedir5(), process.pid);
