@@ -107,7 +107,7 @@ Orca plugins can't give agents new tools, so the plugin puts a command, `agent-t
 - **Orca 1.4.259 or later** (plugin host API 1.9). Older Orca can't load this plugin.
 - Node.js on the PATH for the `agent-team` command (Orca's bundled runtime is used as a fallback).
 - Agents in **terminal mode**. Orca's Chat UI sessions don't run launch hooks, so `@team` and `agent-team` work only in terminal agents; the panel always starts terminal agents.
-- Local workspaces. SSH and remote Orca servers are not supported yet.
+- Workspaces on the machine the plugin runs on. The desktop plugin refuses SSH and remote-server workspaces with a clear message (the panel hides Start and Teams there). A headless Orca server that hosts plugins ([stablyai/orca#54680](https://github.com/stablyai/orca/pull/54680)) can run Ensemble next to its own workspaces, without the panel; see [docs/remote-hosts.md](docs/remote-hosts.md).
 - macOS, Linux or Windows. On Windows, set Orca's terminal shell to **Git Bash**: the plugin rewrites an agent's launch command as a POSIX shell command, which PowerShell and cmd don't read. An agent that runs its own commands in PowerShell or cmd (Codex does) gets `agent-team` from `bin\agent-team.cmd`, beside the shell script Git Bash runs. Agents in WSL workspaces don't get `agent-team`, and the panel doesn't start teams there.
 
 ### Install
@@ -258,7 +258,7 @@ Orca 插件不能给 agent 加工具，所以插件通过 `agent.launch.before` 
 - **Orca 1.4.259 或更新**（插件宿主 API 1.9）。旧版 Orca 无法加载。
 - `agent-team` 命令需要 PATH 里有 Node.js（没有时用 Orca 自带的运行时）。
 - agent 使用**终端模式**。Orca 的 Chat UI 会话不经过启动钩子，`@team` 和 `agent-team` 只在终端 agent 里可用；面板启动的总是终端 agent。
-- 仅本地工作区。暂不支持 SSH 和远程 Orca 服务器。
+- 插件所在机器上的工作区。桌面端插件会明确拒绝 SSH 和远程服务器上的工作区（面板在那里隐藏“开始”和“团队”）。托管插件的无界面 Orca 服务器（[stablyai/orca#54680](https://github.com/stablyai/orca/pull/54680)）可以在它自己的工作区旁运行 Ensemble，但没有面板；见 [docs/remote-hosts.md](docs/remote-hosts.md)。
 - macOS、Linux 或 Windows。在 Windows 上，请把 Orca 的终端 shell 设为 **Git Bash**：插件会把 agent 的启动命令改写成 POSIX shell 命令，PowerShell 和 cmd 读不了。在 PowerShell 或 cmd 里执行自身命令的 agent（Codex 就是）通过 `bin\agent-team.cmd` 使用 `agent-team`，它和 Git Bash 运行的 shell 脚本放在一起。WSL 工作区里的 agent 用不了 `agent-team`，面板也不会在那里启动团队。
 
 ### 安装
