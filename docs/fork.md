@@ -21,7 +21,26 @@ a sync (`git fetch && git rebase origin/nq/main`).
 orca plugin install https://github.com/michalchmura/orca-ensemble#nq/main
 ```
 
-or a release tag, such as `#v0.5.28-nq.1`. The plugin id stays `ensemble`, so this replaces an upstream install.
+or a release tag, such as `#v0.5.28-nq.1`. The manifest id stays `ensemble`; Orca keys an install by publisher and id,
+so the fork installs as `michalchmura.ensemble`, next to upstream's (publisher `DueGin`; `orca plugin list` shows its key), not over it. Uninstall the
+upstream one first, or both run.
+
+**Pin the ref.** Without one, `orca plugin install` takes the newest `vX.Y.Z` tag, and this repository also carries
+upstream's tags. A fork release is a semver prerelease (`v0.5.28-nq.1`), which sorts *below* `v0.5.28`, so an unpinned
+install (or an update of a tag install) can land on upstream's `v0.5.28` code. Install with `@v<version>-nq.<n>` or
+`#nq/main`.
+
+## The name: "[MC] Ensemble"
+
+Everything Orca shows of the plugin says `[MC] Ensemble`: the manifest name, the panel title and header, the command
+palette entries, the status bar tooltip, notification titles, the mail terminal's tab and the README title (in Chinese,
+`[MC] 智能体团队` / `[MC] 代理團隊`). `scripts/fork-brand.mjs` applies it, idempotently; `--check` only reports.
+
+It is not a commit on top of upstream: a rebase would conflict whenever upstream touched a neighbouring line (each
+upstream release bumps `"version"`, right under `"name"`). The sync runs the script after the rebase instead, and the
+release commit carries the result, so `nq/main` and every release tag are branded. If upstream renames or moves a
+place it brands, the script exits 2, the sync opens an `upstream-sync` issue and releases nothing; update `RULES` in the
+script. `tests/fork-brand.test.ts` runs it on this checkout's files, so a pull request that breaks it fails CI.
 
 ## Hourly sync (`.github/workflows/upstream-sync.yml`, `scripts/upstream-sync.sh`)
 
@@ -29,10 +48,11 @@ or a release tag, such as `#v0.5.28-nq.1`. The plugin id stays `ensemble`, so th
 2. When upstream moved, rebases `nq/main` onto it. Merge commits are flattened, commits upstream already has are
    skipped, and earlier fork release commits (`nq-release: …`) are dropped. `dist/` is build output: conflicts in it
    take the base's side, and the release step rebuilds it.
-3. Runs `npm ci`, `npm run typecheck`, `npm test` and `npm run build`.
+3. Brands the tree (`scripts/fork-brand.mjs`, above), then runs `npm ci`, `npm run typecheck`, `npm test` and
+   `npm run build`.
 4. When `nq/main` has its own commits and its tip is not a release yet (upstream moved, or a pull request was merged),
    commits `nq-release: v<upstream version>-nq.<n>` with the version in `package.json`, `package-lock.json` and
-   `orca-plugin.json` and a fresh `dist/`, tags it, pushes `nq/main` with `--force-with-lease` and the tag, and
+   `orca-plugin.json`, the brand and a fresh `dist/`, tags it, pushes `nq/main` with `--force-with-lease` and the tag, and
    publishes a GitHub release. `-nq.<n>` is a semver prerelease, so it never collides with an upstream version.
 
 A conflict, a failed check or a refused push opens an issue labelled `upstream-sync` (or comments on the open one for
