@@ -11,7 +11,8 @@
 #   Upstream's tags never reach the fork: an upstream tag vX.Y.Z outranks the fork's vX.Y.Z-nq.n, so an unpinned
 #   `orca plugin install` would pick upstream's code. The upstream remote is set to --no-tags, every fetch names its
 #   refspecs, only the one release tag is ever pushed, and the run stops (exit 6) if the fork already carries a
-#   non-fork tag at or above its latest release.
+#   non-fork stable tag (Orca's installer prefers any stable tag to a prerelease), or a non-fork prerelease at or above
+#   its latest release.
 # Exit codes: 0 done (or nothing to do), 2 the mirror branch has diverged, 3 rebase conflict, 4 checks failed,
 # 5 push refused, 6 the fork carries an upstream tag that outranks its releases. On 2-5 it writes a Markdown report to $SYNC_REPORT (default: sync-report.md) for the issue.
 #
@@ -54,21 +55,23 @@ up=$(git rev-parse upstream/main)
 fork_tip=$(git rev-parse "$REMOTE/$BRANCH")
 output upstream "$up"
 
-# 0. No upstream tag on the fork may outrank its latest release (semver puts vX.Y.Z above vX.Y.Z-nq.n).
+# 0. No upstream tag on the fork may outrank its releases. Orca's installer takes the newest stable tag whenever there
+#    is one, and looks at prereleases (the fork's vX.Y.Z-nq.n) only when there is none: so any stable vX.Y.Z on the fork
+#    wins, whatever its version. A non-fork prerelease wins once its version is at or above the latest release's.
 remote_tags=$(git ls-remote --tags --refs "$REMOTE" | sed 's#.*refs/tags/##')
 latest=$(grep -E -- "-${SUFFIX}\.[0-9]+$" <<<"$remote_tags" | sed -E "s/^v//; s/-${SUFFIX}\..*//" | sort -V | tail -1 || true)
-if [[ -n $latest ]]; then
-  outranking=$(grep -v -E -- "-${SUFFIX}\.[0-9]+$" <<<"$remote_tags" | grep -E '^v?[0-9]' | while read -r tag; do
-    core=${tag#v}; core=${core%%-*}
-    [[ $(printf '%s\n%s\n' "$latest" "$core" | sort -V | head -1) == "$latest" ]] && echo "$tag"
-  done || true)
-  if [[ -n $outranking ]]; then
-    fail 6 tags "The fork carries tags that aren't fork releases and sort at or above its latest release v${latest}-${SUFFIX}.*, so an unpinned \`orca plugin install\` would pick them:
+outranking=$(grep -v -E -- "-${SUFFIX}\.[0-9]+$" <<<"$remote_tags" | grep -E '^v?[0-9]+\.[0-9]+\.[0-9]+' | while read -r tag; do
+  core=${tag#v}; core=${core%%+*}
+  if [[ $core != *-* ]]; then echo "$tag"; continue; fi
+  core=${core%%-*}
+  [[ -n $latest && $(printf '%s\n%s\n' "$latest" "$core" | sort -V | head -1) == "$latest" ]] && echo "$tag"
+done || true)
+if [[ -n $outranking ]]; then
+  fail 6 tags "The fork carries tags that aren't fork releases and that Orca's installer would pick over the fork's \`-${SUFFIX}.n\` releases (it takes the newest stable tag whenever one exists), so an unpinned \`orca plugin install\` would install them:
 
 $(sed 's/^/- `/; s/$/`/' <<<"$outranking")
 
 Delete them: $(sed 's#^#`git push '"$REMOTE"' :refs/tags/#; s/$/`/' <<<"$outranking" | paste -sd' ' -). Nothing was pushed."
-  fi
 fi
 
 # 1. The mirror only ever fast-forwards.
