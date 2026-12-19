@@ -102,7 +102,12 @@ describe.skipIf(process.platform === "win32")("serving an earlier version's sock
       socket.on("error", reject);
       socket.write("ping\n");
     });
-  const answering = (text: string) => createServer((socket) => socket.end(text));
+  // The worker's probe connects and drops at once, so the answer can meet a reset; the plugin's own server ignores those
+  // socket errors (main.ts) and so does this one, or Vitest fails the run on an unhandled ECONNRESET.
+  const answering = (text: string) => createServer((socket) => {
+    socket.on("error", () => undefined);
+    socket.end(text);
+  });
   const listening = (server: Server) => new Promise<void>((resolve) => (server.listening ? resolve() : server.once("listening", () => resolve())));
 
   it("waits while the earlier worker still serves it, then takes it", async () => {
