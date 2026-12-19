@@ -8,8 +8,12 @@
 #   4. when the fork branch has its own commits and its tip is not a fork release yet, commits a release
 #      `v<upstream version>-nq.<n>` (a semver prerelease, so it never collides with an upstream version), tags it and
 #      pushes the branch (with a lease) and the tag.
+#   Upstream's tags never reach the fork: an upstream tag vX.Y.Z outranks the fork's vX.Y.Z-nq.n, so an unpinned
+#   `orca plugin install` would pick upstream's code. The upstream remote is set to --no-tags, every fetch names its
+#   refspecs, only the one release tag is ever pushed, and the run stops (exit 6) if the fork already carries a
+#   non-fork tag at or above its latest release.
 # Exit codes: 0 done (or nothing to do), 2 the mirror branch has diverged, 3 rebase conflict, 4 checks failed,
-# 5 push refused. On 2-5 it writes a Markdown report to $SYNC_REPORT (default: sync-report.md) for the issue.
+# 5 push refused, 6 the fork carries an upstream tag that outranks its releases. On 2-5 it writes a Markdown report to $SYNC_REPORT (default: sync-report.md) for the issue.
 #
 # Env: UPSTREAM_URL, FORK_REMOTE (origin), FORK_BRANCH (nq/main), MIRROR_BRANCH (main), VERSION_SUFFIX (nq),
 #      DRY_RUN=1 (no pushes), CHECK_CMD (default: npm ci && npm run typecheck && npm test), SYNC_REPORT.
@@ -30,7 +34,8 @@ output() {
   if [[ -n ${GITHUB_OUTPUT:-} ]]; then echo "$1=$2" >>"$GITHUB_OUTPUT"; fi
 }
 push() {
-  if [[ $DRY == 1 ]]; then echo "dry run: git push $*"; else git push "$@"; fi
+  # Every push names its refs; followTags off so a local setting can't carry other tags along.
+  if [[ $DRY == 1 ]]; then echo "dry run: git push $*"; else git -c push.followTags=false push "$@"; fi
 }
 fail() { # code kind message
   output result "$2"
@@ -39,12 +44,32 @@ fail() { # code kind message
   exit "$1"
 }
 
-git remote get-url upstream >/dev/null 2>&1 || git remote add upstream "$UPSTREAM_URL"
+git remote get-url upstream >/dev/null 2>&1 || git remote add --no-tags upstream "$UPSTREAM_URL"
+git config remote.upstream.tagOpt --no-tags
 git fetch --quiet --no-tags upstream "+refs/heads/main:refs/remotes/upstream/main"
-git fetch --quiet --tags "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" "+refs/heads/$MIRROR:refs/remotes/$REMOTE/$MIRROR"
+# The fork's own tags (they number the next release in step 4); upstream's are never fetched.
+git fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" \
+  "+refs/heads/$MIRROR:refs/remotes/$REMOTE/$MIRROR" "+refs/tags/*:refs/tags/*"
 up=$(git rev-parse upstream/main)
 fork_tip=$(git rev-parse "$REMOTE/$BRANCH")
 output upstream "$up"
+
+# 0. No upstream tag on the fork may outrank its latest release (semver puts vX.Y.Z above vX.Y.Z-nq.n).
+remote_tags=$(git ls-remote --tags --refs "$REMOTE" | sed 's#.*refs/tags/##')
+latest=$(grep -E -- "-${SUFFIX}\.[0-9]+$" <<<"$remote_tags" | sed -E "s/^v//; s/-${SUFFIX}\..*//" | sort -V | tail -1 || true)
+if [[ -n $latest ]]; then
+  outranking=$(grep -v -E -- "-${SUFFIX}\.[0-9]+$" <<<"$remote_tags" | grep -E '^v?[0-9]' | while read -r tag; do
+    core=${tag#v}; core=${core%%-*}
+    [[ $(printf '%s\n%s\n' "$latest" "$core" | sort -V | head -1) == "$latest" ]] && echo "$tag"
+  done || true)
+  if [[ -n $outranking ]]; then
+    fail 6 tags "The fork carries tags that aren't fork releases and sort at or above its latest release v${latest}-${SUFFIX}.*, so an unpinned \`orca plugin install\` would pick them:
+
+$(sed 's/^/- `/; s/$/`/' <<<"$outranking")
+
+Delete them: $(sed 's#^#`git push '"$REMOTE"' :refs/tags/#; s/$/`/' <<<"$outranking" | paste -sd' ' -). Nothing was pushed."
+  fi
+fi
 
 # 1. The mirror only ever fast-forwards.
 mirror=$(git rev-parse "$REMOTE/$MIRROR")
