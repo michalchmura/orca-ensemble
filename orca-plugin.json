@@ -3,8 +3,8 @@
   "manifestVersion": 2,
   "execution": "trusted-worker",
   "id": "ensemble",
-  "name": "Ensemble",
-  "version": "0.5.28",
+  "name": "[MC] Ensemble",
+  "version": "0.5.28-nq.1",
   "description": "Run a request with a team of agents: a lead that does intake, a shared task board, plan approval, messages and file claims (team mode); splits the work across isolated members (delegation mode); or hands work between members peer-to-peer until they report back (swarm mode). Each role runs on its own agent CLI and model. Live data-flow dashboard, visual team editor, presets, and @team in any new agent.",
   "author": {
     "name": "DueGin"
@@ -43,7 +43,7 @@
     "panels": [
       {
         "id": "dashboard",
-        "title": "Ensemble",
+        "title": "[MC] Ensemble",
         "icon": "bot",
         "entry": "dist/panel.html"
       }
@@ -71,15 +71,15 @@
     "commands": [
       {
         "id": "ensemble.openLatestReport",
-        "title": "Ensemble: Open the latest run report"
+        "title": "[MC] Ensemble: Open the latest run report"
       },
       {
         "id": "ensemble.installCommand",
-        "title": "Ensemble: Install the orca-ensemble command (drive teams from other agents)"
+        "title": "[MC] Ensemble: Install the orca-ensemble command (drive teams from other agents)"
       },
       {
         "id": "ensemble.startHere",
-        "title": "Ensemble: Start a team session"
+        "title": "[MC] Ensemble: Start a team session"
       }
     ],
     "statusBarItems": [
@@ -87,7 +87,7 @@
         "id": "teams",
         "text": "Teams",
         "icon": "bot",
-        "tooltip": "Ensemble",
+        "tooltip": "[MC] Ensemble",
         "command": "ensemble.openLatestReport"
       }
     ],

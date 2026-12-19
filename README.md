@@ -1,6 +1,6 @@
 <p align="center"><img src="assets/logo.png" width="128" alt="Ensemble logo: a round robot orca with an antenna and a black visor, two small robots in front of it"></p>
 
-# Ensemble for Orca · Orca 智能体团队插件
+# [MC] Ensemble for Orca · Orca 智能体团队插件
 
 **[English](#english)** · **[中文](#中文)**
 

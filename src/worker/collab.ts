@@ -1104,7 +1104,7 @@ async function finishPlanner(terminalId: string): Promise<void> {
       const workspaces = await orca().listWorkspaces().catch(() => []);
       const row = workspaces.find((entry) => entry.path === job.root);
       if (row) await orca().openFile(row.id, job.file).catch(() => undefined);
-      await orca().notify("Ensemble", `${job.file}`);
+      await orca().notify("[MC] Ensemble", `${job.file}`);
     }
     return;
   }

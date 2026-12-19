@@ -267,7 +267,7 @@ export function createApi(deps: ApiDeps) {
       : agent === "opencode2"
       ? inLanguage(lang, `${agent}'s model could not be set at launch; it may run OpenCode's built-in default model.`, `${agent} 启动时没能设置模型，它可能在用 OpenCode 内置的默认模型。`, `${agent} 啟動時沒能設定模型，它可能在用 OpenCode 內建的預設模型。`)
       : inLanguage(lang, `${agent} doesn't take a model at launch; it runs its configured model.`, `${agent} 不在启动时接收模型，改用它自己配置的模型。`, `${agent} 不在啟動時接收模型，改用它自己設定的模型。`);
-    await adapter.notify("Ensemble", text).catch(() => undefined);
+    await adapter.notify("[MC] Ensemble", text).catch(() => undefined);
   }
 
   /** Refuses a workspace in WSL: the plugin leaves its agents' launches alone, so they have no `agent-team`. */

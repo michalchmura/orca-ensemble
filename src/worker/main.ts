@@ -106,7 +106,7 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
     const text = active.length
       ? inLanguage(lang, `Teams ${active.length} · ${working} working${briefs ? ` · ${briefs} to confirm` : ""}`, `团队 ${active.length} · ${working} 工作中${briefs ? ` · ${briefs} 待确认` : ""}`, `團隊 ${active.length} · ${working} 工作中${briefs ? ` · ${briefs} 待確認` : ""}`)
       : briefs ? (inLanguage(lang, `Teams · ${briefs} to confirm`, `团队 · ${briefs} 待确认`, `團隊 · ${briefs} 待確認`)) : inLanguage(lang, "Teams", "团队", "團隊");
-    await orca.host.call("statusBar.update", { id: "teams", text, icon: "bot", tone: attention ? "warning" : briefs ? "accent" : working ? "success" : "neutral", tooltip: inLanguage(lang, "Ensemble: open the panel", "智能体团队：打开面板", "代理團隊：開啟面板"), visible: true }).catch(() => undefined);
+    await orca.host.call("statusBar.update", { id: "teams", text, icon: "bot", tone: attention ? "warning" : briefs ? "accent" : working ? "success" : "neutral", tooltip: inLanguage(lang, "[MC] Ensemble: open the panel", "[MC] 智能体团队：打开面板", "[MC] 代理團隊：開啟面板"), visible: true }).catch(() => undefined);
   }
   void updateStatusBar();
 

@@ -9858,7 +9858,7 @@ ${model ?? ""}`;
   async sender(path) {
     const known = this.senders.get(path);
     if (known && await this.terminalAlive(known)) return known;
-    const created = await this.runCli(["terminal", "create", "--worktree", `path:${path}`, "--title", "Ensemble", "--command", senderCommand()], 6e4);
+    const created = await this.runCli(["terminal", "create", "--worktree", `path:${path}`, "--title", "[MC] Ensemble", "--command", senderCommand()], 6e4);
     this.senders.set(path, created.terminal.handle);
     return created.terminal.handle;
   }
@@ -11609,7 +11609,7 @@ async function finishPlanner(terminalId) {
       const workspaces = await orca().listWorkspaces().catch(() => []);
       const row = workspaces.find((entry) => entry.path === job.root);
       if (row) await orca().openFile(row.id, job.file).catch(() => void 0);
-      await orca().notify("Ensemble", `${job.file}`);
+      await orca().notify("[MC] Ensemble", `${job.file}`);
     }
     return;
   }
@@ -13234,7 +13234,7 @@ function createApi(deps) {
     if (!note) return;
     const lang = languageFromLocale(deps.locale());
     const text2 = note === "chat" ? inLanguage(lang, `${agent} takes a model only as a chat; it was started as one.`, `${agent} 只有以聊天方式运行才接收模型，已按聊天启动。`, `${agent} 只有以聊天方式執行才接收模型，已按聊天啟動。`) : note === "effort" ? inLanguage(lang, `${agent} doesn't take that effort at launch; it runs its own default effort.`, `${agent} 不接受所指定的推理强度，改用它自己的默认强度。`, `${agent} 不接受所指定的推理強度，改用它自己的預設強度。`) : agent === "opencode2" ? inLanguage(lang, `${agent}'s model could not be set at launch; it may run OpenCode's built-in default model.`, `${agent} 启动时没能设置模型，它可能在用 OpenCode 内置的默认模型。`, `${agent} 啟動時沒能設定模型，它可能在用 OpenCode 內建的預設模型。`) : inLanguage(lang, `${agent} doesn't take a model at launch; it runs its configured model.`, `${agent} 不在启动时接收模型，改用它自己配置的模型。`, `${agent} 不在啟動時接收模型，改用它自己設定的模型。`);
-    await adapter.notify("Ensemble", text2).catch(() => void 0);
+    await adapter.notify("[MC] Ensemble", text2).catch(() => void 0);
   }
   function notInWsl(path) {
     if ((deps.platform ?? process.platform) === "win32" && isWslPath(path)) throw new Error("Agent teams can't run in a WSL workspace yet: its agents can't reach the plugin. Pick a Windows workspace.");
@@ -14104,7 +14104,7 @@ async function activate(orca2) {
     const briefs = store2.leads().filter((lead) => lead.brief && !lead.brief.confirmedBy && !lead.endedAt).length;
     const lang = languageFromLocale(locale);
     const text2 = active.length ? inLanguage(lang, `Teams ${active.length} · ${working} working${briefs ? ` · ${briefs} to confirm` : ""}`, `团队 ${active.length} · ${working} 工作中${briefs ? ` · ${briefs} 待确认` : ""}`, `團隊 ${active.length} · ${working} 工作中${briefs ? ` · ${briefs} 待確認` : ""}`) : briefs ? inLanguage(lang, `Teams · ${briefs} to confirm`, `团队 · ${briefs} 待确认`, `團隊 · ${briefs} 待確認`) : inLanguage(lang, "Teams", "团队", "團隊");
-    await orca2.host.call("statusBar.update", { id: "teams", text: text2, icon: "bot", tone: attention ? "warning" : briefs ? "accent" : working ? "success" : "neutral", tooltip: inLanguage(lang, "Ensemble: open the panel", "智能体团队：打开面板", "代理團隊：開啟面板"), visible: true }).catch(() => void 0);
+    await orca2.host.call("statusBar.update", { id: "teams", text: text2, icon: "bot", tone: attention ? "warning" : briefs ? "accent" : working ? "success" : "neutral", tooltip: inLanguage(lang, "[MC] Ensemble: open the panel", "[MC] 智能体团队：打开面板", "[MC] 代理團隊：開啟面板"), visible: true }).catch(() => void 0);
   }
   void updateStatusBar();
   orca2.events.on("agent.status.changed", (payload) => {
