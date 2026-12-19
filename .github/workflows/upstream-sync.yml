@@ -32,9 +32,10 @@ jobs:
           # Rebased commits carry .github/workflows files; GITHUB_TOKEN may not push those. SYNC_TOKEN, a token with
           # contents and workflows write on this repository, lets it; without it the push step reports why.
           token: ${{ secrets.SYNC_TOKEN || github.token }}
+      # Node 24 ships npm 11, which wrote package-lock.json; npm 10 rejects it (vite's optional esbuild peer).
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24
       - name: Git identity
         run: |
           git config user.name "github-actions[bot]"
