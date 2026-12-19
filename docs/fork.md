@@ -55,7 +55,16 @@ script. `tests/fork-brand.test.ts` runs it on this checkout's files, so a pull r
    `orca-plugin.json`, the brand and a fresh `dist/`, tags it, pushes `nq/main` with `--force-with-lease` and the tag, and
    publishes a GitHub release. `-nq.<n>` is a semver prerelease, so it never collides with an upstream version.
 
-A conflict, a failed check or a refused push opens an issue labelled `upstream-sync` (or comments on the open one for
+**Tags.** Upstream's tags never reach the fork. Semver ranks `v0.5.28` above `v0.5.28-nq.1`, so one upstream tag on
+the fork makes an unpinned `orca plugin install michalchmura/orca-ensemble` (or `orca plugin update`) pick upstream's
+code. The script adds the upstream remote with `--no-tags` (and sets it on an existing one), fetches named refspecs
+only, pushes only the release tag it made (with `push.followTags` off), and stops before step 1 (exit 6, an issue
+listing them) when the fork already carries a non-fork tag at or above its latest release; delete those with
+`git push origin :refs/tags/<tag>`. Older upstream tags (up to `v0.5.27`) are left alone. `tests/upstream-sync.test.ts`
+runs the script on throwaway repositories to check this. In a local clone, keep upstream's tags out with
+`git config remote.upstream.tagOpt --no-tags`, and never `git push --tags` to `origin`.
+
+A conflict, a failed check, a refused push or an outranking tag opens an issue labelled `upstream-sync` (or comments on the open one for
 the same upstream commit) and pushes nothing. The next successful run closes those issues.
 
 Run it by hand from Actions → Upstream sync → Run workflow (with **dry run** to only check), or locally:

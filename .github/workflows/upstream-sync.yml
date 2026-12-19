@@ -28,6 +28,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: nq/main
+          # Full history for the rebase. This fetches only this repository's tags; the script never fetches or
+          # pushes upstream's (an upstream vX.Y.Z would outrank the fork's vX.Y.Z-nq.n for an unpinned install).
           fetch-depth: 0
           # Rebased commits carry .github/workflows files; GITHUB_TOKEN may not push those. SYNC_TOKEN, a token with
           # contents and workflows write on this repository, lets it; without it the push step reports why.
