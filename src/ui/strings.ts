@@ -635,6 +635,9 @@ export const STRINGS = {
     "create": "Create"
    },
    "problems": "Setup problems",
+   "botChat": "This is the chat of the bot {{bot}}. A bot's home holds its notes only, so Ensemble doesn't put teams there and Start and Teams are off. Ask the bot to run a team in one of your projects; it runs this on its computer (orca-ensemble skill prints the how-to). Or focus a project's workspace to use this panel.",
+   "botChatOn": "This is the chat of the bot {{bot}}, which runs on {{on}}. A bot's home holds its notes only, and this copy of Ensemble can't reach that computer, so Start and Teams are off here. Ask the bot to run a team in one of its projects; it runs this with the Ensemble installed on {{on}} (orca-ensemble skill prints the how-to).",
+   "unknownPlace": "Ensemble can't see where {{name}} keeps its files: Orca doesn't list it to this plugin (it may be on another computer, or a bot's chat). Start and Teams are off here; focus a workspace of a project on this computer.",
    "otherHost": "This workspace is on {{host}}. Ensemble runs teams only in workspaces on the machine it runs on, so starting and editing teams is off here. Open a local workspace, or run Ensemble on that host (an Orca server that hosts plugins).",
    "loading": "Loading…",
    "error": "Something went wrong: {{error}}",
@@ -1273,6 +1276,9 @@ export const STRINGS = {
     "create": "创建"
    },
    "problems": "配置问题",
+   "botChat": "这是机器人 {{bot}} 的对话。机器人的主目录只存放它的笔记，所以 Ensemble 不会在那里放团队，「开始」和「团队」已关闭。请让机器人在你的某个项目里运行团队，它会在自己的电脑上执行下面的命令（orca-ensemble skill 会打印说明）。或者聚焦某个项目的工作区来使用此面板。",
+   "botChatOn": "这是机器人 {{bot}} 的对话，它运行在 {{on}}。机器人的主目录只存放它的笔记，而这里的 Ensemble 无法访问那台电脑，所以「开始」和「团队」已关闭。请让机器人在它的某个项目里运行团队，它会用 {{on}} 上安装的 Ensemble 执行下面的命令（orca-ensemble skill 会打印说明）。",
+   "unknownPlace": "Ensemble 看不到 {{name}} 的文件位置：Orca 没有把它列给本插件（可能在另一台电脑上，或是机器人的对话）。这里「开始」和「团队」已关闭，请聚焦这台电脑上某个项目的工作区。",
    "otherHost": "此工作区位于 {{host}}。Ensemble 只能在它所运行的机器上的工作区里运行团队，所以这里不能启动或编辑团队。请打开本地工作区，或在那台主机上运行 Ensemble（托管插件的 Orca 服务器）。",
    "loading": "加载中…",
    "error": "出错了：{{error}}",
@@ -1914,6 +1920,9 @@ export const STRINGS = {
     "create": "建立"
    },
    "problems": "設定問題",
+   "botChat": "這是機器人 {{bot}} 的對話。機器人的主目錄只存放它的筆記，所以 Ensemble 不會在那裡放團隊，「開始」和「團隊」已關閉。請讓機器人在你的某個專案裡執行團隊，它會在自己的電腦上執行下面的指令（orca-ensemble skill 會印出說明）。或者聚焦某個專案的工作區來使用這個面板。",
+   "botChatOn": "這是機器人 {{bot}} 的對話，它在 {{on}} 上執行。機器人的主目錄只存放它的筆記，而這裡的 Ensemble 無法連到那台電腦，所以「開始」和「團隊」已關閉。請讓機器人在它的某個專案裡執行團隊，它會用 {{on}} 上安裝的 Ensemble 執行下面的指令（orca-ensemble skill 會印出說明）。",
+   "unknownPlace": "Ensemble 看不到 {{name}} 的檔案位置：Orca 沒有把它列給這個外掛（可能在另一台電腦上，或是機器人的對話）。這裡「開始」和「團隊」已關閉，請聚焦這台電腦上某個專案的工作區。",
    "otherHost": "這個工作區位於 {{host}}。Ensemble 只能在它所執行的電腦上的工作區裡執行團隊，所以這裡不能啟動或編輯團隊。請開啟本機工作區，或在那台主機上執行 Ensemble（代管外掛的 Orca 伺服器）。",
    "loading": "載入中…",
    "error": "發生錯誤：{{error}}",

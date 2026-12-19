@@ -105,7 +105,7 @@ export interface WorkspaceAgentView {
 
 export interface AppState {
   /** The focused workspace, with its agents. */
-  focused: { workspaceId: string | null; name: string; branch: string; path: string | null; projectId: string | null; projectPath: string | null; projectName: string | null; projectKind: "git" | "folder" | null; /** The host the workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`): teams can't run there. */ hostId?: string | null; agents: WorkspaceAgentView[] } | null;
+  focused: { workspaceId: string | null; name: string; branch: string; path: string | null; projectId: string | null; projectPath: string | null; projectName: string | null; projectKind: "git" | "folder" | null; /** The host the workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`): teams can't run there. */ hostId?: string | null; /** What the focus is: a workspace with a folder Ensemble can use, a bot's chat (its home holds notes only), or a workspace whose folder Orca doesn't tell this plugin (another computer's, or hidden). Teams start and are edited only for `workspace`. */ place?: "workspace" | "bot" | "unknown"; /** The bot whose chat is focused; `on` names the paired computer it runs on, null for this one or unknown. */ bot?: { name: string; on: string | null } | null; agents: WorkspaceAgentView[] } | null;
   leads: LeadView[];
   /** Planner agents writing team files in the focused checkout, newest first. */
   planners: { terminalId: string; file: string; goal: string; status: "planning" | "done" | "failed"; errors: string[]; startedAt: string }[];

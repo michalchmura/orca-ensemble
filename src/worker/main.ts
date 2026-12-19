@@ -13,7 +13,7 @@ import type { AppState } from "../shared/views";
 import { OrcaAdapter, type OrcaWorker } from "./adapter";
 import { createApi } from "./api";
 import { CLIENT_BIN, handleClient } from "./client";
-import { installAgentTeamCommand, installClientCommand, removeCurrent, writeCurrent } from "./client-install";
+import { installAgentTeamCommand, installClientCommand, installClientCommandIfFree, reclaimCurrent, removeCurrent, writeCurrent } from "./client-install";
 import { endLead, handleShim, initCollaboration, lastMessage, noteAgentWorking, onAgentStatus, startSweep } from "./collab";
 import { onAgentLaunch, onAgentPrompt, type HookDeps } from "./hooks";
 import { listenRetrying, listenWhenFree, privateSocketFolder } from "./listen";
@@ -55,6 +55,8 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
     try {
       teamShim = installAgentTeamCommand(homedir(), teamBin);
       if (!teamShim) orca.log(`leaving ${join(homedir(), ".local", "bin", TEAM_BIN)} alone: it is not the Ensemble plugin's shim, so chats use the full path`);
+      // `orca-ensemble` for bots and other agents (a server has no command palette to install it from).
+      if (!installClientCommandIfFree(homedir())) orca.log(`leaving ${join(homedir(), ".local", "bin", CLIENT_BIN)} alone: it is not the Ensemble plugin's shim`);
     } catch (error) {
       orca.log(`installing agent-team in ~/.local/bin: ${String(error)}`);
     }
@@ -206,11 +208,24 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
   const server = serveShim(ownSocket, serve, log);
   // Agents an earlier version started name its socket: served here too once that version's worker lets it go.
   const bridges = [...new Set(earlier.map((root) => socketPath(root)))].filter((path) => path !== ownSocket).map((path) => serveShim(path, serve, log, { takeOver: false }));
+  const current = { socket: socketPath(pluginRoot), pluginRoot, node: process.execPath, pid: process.pid };
   try {
-    writeCurrent(homedir(), { socket: socketPath(pluginRoot), pluginRoot, node: process.execPath, pid: process.pid });
+    writeCurrent(homedir(), current);
   } catch {
     // `orca-ensemble` still finds this plugin by its own folder.
   }
+  // Another copy that started later (a test run from another folder) takes the record and the agent-team shim, and
+  // leaves them pointing at a dead socket when it stops: take both back once its process is gone.
+  const reclaim = setInterval(() => {
+    try {
+      if (!reclaimCurrent(homedir(), current)) return;
+      orca.log("current.json named a plugin process that is gone: it names this one again");
+      if (process.platform !== "win32") installAgentTeamCommand(homedir(), teamBin);
+    } catch {
+      // Best effort, as at start.
+    }
+  }, 60_000);
+  reclaim.unref?.();
   const stopSweep = startSweep();
 
   // Leads whose terminal is gone end; checked now and then, not on every view.
@@ -241,6 +256,7 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
   deactivateHandlers.push(() => {
     stopSweep();
     clearInterval(liveness);
+    clearInterval(reclaim);
     server.close();
     for (const bridge of bridges) bridge.close();
     removeCurrent(homedir(), process.pid);

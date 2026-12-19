@@ -69,14 +69,17 @@ function App() {
   const focusedPath = state?.focused?.path ?? null;
   // A workspace on another host (SSH, a remote Orca server): teams can't start or be edited there from this plugin.
   const remote = state?.focused?.hostId ?? null;
-  const shown: Tab = remote ? "session" : tab;
+  // A bot's chat (its home holds notes only) or a workspace whose folder Orca doesn't tell the plugin: no teams here either.
+  const place = state?.focused ? (state.focused.place ?? "workspace") : "workspace";
+  const blocked = !!remote || place !== "workspace";
+  const shown: Tab = blocked ? "session" : tab;
   const here = useMemo(() => (state?.leads ?? []).filter((lead) => lead.path === focusedPath), [state, focusedPath]);
   // A workspace without a session opens on Start.
   const opened = useRef(false);
   useEffect(() => {
     if (!state || opened.current) return;
     opened.current = true;
-    if (!here.length && !state.leads.some((lead) => !lead.ended) && !state.focused?.hostId) setTab("start");
+    if (!here.length && !state.leads.some((lead) => !lead.ended) && !state.focused?.hostId && (state.focused?.place ?? "workspace") === "workspace") setTab("start");
   }, [state, here]);
 
   if (!state) {
@@ -121,12 +124,21 @@ function App() {
           onChange={setTab}
           options={[
             { value: "session", label: <span className="row" style={{ "--gap": "5px", justifyContent: "center" } as React.CSSProperties}>{t("app.tabs.session")}{state.leads.some((lead) => lead.pendingBrief && !lead.pendingBrief.confirmed && !lead.ended) ? <span className="dot live" style={{ "--tone": "var(--c-brief)" } as React.CSSProperties} /> : null}</span> },
-            ...(remote ? [] : [{ value: "start" as const, label: t("app.tabs.start") }, { value: "teams" as const, label: t("app.tabs.teams") }]),
+            ...(blocked ? [] : [{ value: "start" as const, label: t("app.tabs.start") }, { value: "teams" as const, label: t("app.tabs.teams") }]),
           ]}
         />
         {remote ? (
           <div className="callout small" role="status" style={{ "--tone": "var(--warn)" } as React.CSSProperties}>
             {t("app.otherHost", { host: remote })}
+          </div>
+        ) : place === "bot" ? (
+          <div className="callout small stack" role="status" style={{ "--gap": "4px", "--tone": "var(--warn)" } as React.CSSProperties}>
+            <span>{state.focused?.bot?.on ? t("app.botChatOn", { bot: state.focused.bot.name, on: state.focused.bot.on }) : t("app.botChat", { bot: state.focused?.bot?.name ?? state.focused?.name ?? "" })}</span>
+            <span className="mono tiny">orca-ensemble start &lt;project&gt; --worktree &lt;name&gt; "&lt;request&gt;"</span>
+          </div>
+        ) : place === "unknown" ? (
+          <div className="callout small" role="status" style={{ "--tone": "var(--warn)" } as React.CSSProperties}>
+            {t("app.unknownPlace", { name: state.focused?.name ?? "" })}
           </div>
         ) : null}
         {state.pluginReady.problems.length ? (

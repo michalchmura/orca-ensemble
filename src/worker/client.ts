@@ -5,7 +5,8 @@
 import { realpathSync } from "node:fs";
 import type { ShimRequest, ShimResponse } from "../shared/ipc";
 import { isPromptLanguage, isTeamMode, TEAM_MODES, type PromptLanguage, type TeamMode } from "../shared/modes";
-import { teamTitle } from "../shared/team";
+import { BOT_SKILL } from "../shared/bot-skill";
+import { blankTeam, teamTitle } from "../shared/team";
 import type { LeadView, ProjectView, RunDetail, StartInput } from "../shared/views";
 import type { Api } from "./api";
 
@@ -70,7 +71,8 @@ export const CLIENT_HELP = `${CLIENT_BIN}: run tasks with an Ensemble agent team
                                   "Default team" setting
       --mode auto|team|delegation|none   this session's mode (default: the team's)
       --language zh|zh-Hant|en    the agents' language (default: the team's, else Orca's)
-      --worktree <name>           run in a new worktree of the project instead of <path> itself
+      --worktree <name>           run in a new worktree of the project instead of <path> itself (recommended
+                                  for bots and other agents: the work stays off the main checkout)
       --wait [seconds]            then wait as \`wait\` does
   ${CLIENT_BIN} sessions                         Team sessions and their state
   ${CLIENT_BIN} status <lead>                    A session: mode, run, members, pending brief, the lead's last reply
@@ -81,9 +83,14 @@ export const CLIENT_HELP = `${CLIENT_BIN}: run tasks with an Ensemble agent team
   ${CLIENT_BIN} mode <lead> <auto|team|delegation|none>   Switch the session's mode (until auto has chosen)
   ${CLIENT_BIN} report <lead|run> [--open]       The run: brief, tasks, members and their results; --open shows it in Orca
   ${CLIENT_BIN} end <lead>                       End the session and close active runs (agent tabs stay open)
+  ${CLIENT_BIN} skill                            The how-to for an Orca bot, as a SKILL.md: keep it in the bot's
+                                                 skills/ensemble/ folder
 
   Add --json to any command for JSON. <path> is a project or workspace folder Orca knows; <lead> is the id \`start\`
-  printed (a prefix is enough).
+  printed (a prefix is enough). With no --team or --preset, and no single team file or "Default team" setting, a
+  session runs on the built-in default team: a Claude lead that picks the mode itself.
+
+From an Orca bot: a bot's home folder holds its notes only and is never a <path>; start in a project, with --worktree.
 
 A typical run, for an agent driving it:
   ${CLIENT_BIN} start ~/code/app --team web "Add a dark mode toggle to the settings page" --wait
@@ -91,6 +98,9 @@ A typical run, for an agent driving it:
   # team mode: the lead first asks questions and records a brief; answer with \`say\`, confirm with \`confirm\`
   ${CLIENT_BIN} wait <lead>        # until the lead reports
   ${CLIENT_BIN} report <lead>      # what each member did`;
+
+/** The team a session runs on when its project has none and there are no presets. */
+export const DEFAULT_TEAM_NAME = "Default team";
 
 type PresetEntry = { id: string; team: { name?: string; mode: string; lead: { agent: string; model?: string }; roles: unknown[]; candidates: { agent: string; model?: string }[] } };
 
@@ -280,6 +290,9 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
       return ok(lines.length ? lines : ["Orca has no projects yet."], { projects: state.projects, presets: state.presets.map((preset) => ({ id: preset.id, name: teamTitle(preset.team), mode: preset.team.mode })) });
     }
 
+    case "skill":
+      return ok([BOT_SKILL], { skill: BOT_SKILL });
+
     case "presets": {
       const { presets } = await api.state();
       return ok(presets.length ? presets.map(presetLine) : ["No presets yet. Save a team as a preset from the team editor."], {
@@ -312,32 +325,37 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
       if (presetWanted && flags.team !== undefined) return fail("Give --team or --preset, not both.");
       let file: ProjectView["teams"][number] | undefined;
       let preset: (typeof state.presets)[number] | undefined;
+      let fallback = false;
       if (presetWanted) {
         const picked = pickPreset(state.presets, presetWanted);
         if (typeof picked === "string") return fail(picked);
         preset = picked;
       } else {
         const wanted = text(flags.team) ?? (project.teams.length === 1 ? project.teams[0]!.file : state.settings.defaultTeam || undefined);
-        if (!wanted) return fail(`${project.name} has ${project.teams.length ? `${project.teams.length} teams` : "no team file"}: name one with --team (${project.teams.map((team) => team.title).join(", ") || "none"}) or a preset with --preset (${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}).`);
-        const key = wanted.toLowerCase();
-        file = project.teams.find((team) => team.file === wanted || team.title.toLowerCase() === key || team.file.toLowerCase().endsWith(`/${key}.team.json`));
-        if (!file) {
-          const picked = pickPreset(state.presets, wanted);
-          preset = typeof picked === "string" ? undefined : picked;
+        // Nothing to pick from (a new project, a bot starting its first team): the built-in default team, written nowhere.
+        if (!wanted && !project.teams.length && !state.presets.length) fallback = true;
+        else if (!wanted) return fail(`${project.name} has ${project.teams.length ? `${project.teams.length} teams` : "no team file"}: name one with --team (${project.teams.map((team) => team.title).join(", ") || "none"}) or a preset with --preset (${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}).`);
+        if (wanted) {
+          const key = wanted.toLowerCase();
+          file = project.teams.find((team) => team.file === wanted || team.title.toLowerCase() === key || team.file.toLowerCase().endsWith(`/${key}.team.json`));
+          if (!file) {
+            const picked = pickPreset(state.presets, wanted);
+            preset = typeof picked === "string" ? undefined : picked;
+          }
         }
-        if (!file && !preset) return fail(`No team or preset "${wanted}" for ${project.name}. Teams: ${project.teams.map((team) => team.title).join(", ") || "none"}; presets: ${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}.`);
+        if (!fallback && !file && !preset) return fail(`No team or preset "${wanted}" for ${project.name}. Teams: ${project.teams.map((team) => team.title).join(", ") || "none"}; presets: ${state.presets.map((entry) => teamTitle(entry.team)).join(", ") || "none"}.`);
       }
       if (file?.errors.length) return fail(`The team file ${file.file} has problems: ${file.errors.join("; ")}`);
       const worktree = text(flags.worktree);
       const input: StartInput = {
         ...(worktree ? { projectPath: project.path, newWorkspace: { name: worktree } } : { workspacePath: path }),
-        team: file ? { kind: "file", file: file.file, root: project.path } : { kind: "preset", presetId: preset!.id },
+        team: file ? { kind: "file", file: file.file, root: project.path } : preset ? { kind: "preset", presetId: preset.id } : { kind: "inline", team: blankTeam(DEFAULT_TEAM_NAME) },
         request: requestText,
         ...(mode ? { mode: mode as TeamMode } : {}),
         ...(language ? { language: language as PromptLanguage } : {}),
       };
       const started = await api.start(input);
-      const head = [`Started ${file ? `the team ${file.title}` : `the preset ${teamTitle(preset!.team)}`} in ${started.path}.`, `Lead: ${started.terminalId}`];
+      const head = [`Started ${file ? `the team ${file.title}` : preset ? `the preset ${teamTitle(preset.team)}` : `the built-in default team (a Claude lead that picks the mode; ${project.name} has no team file or preset yet)`} in ${started.path}.`, `Lead: ${started.terminalId}`];
       if (flags.wait) {
         const waited = await waitFor(started.terminalId, Number(text(flags.wait) ?? 540) || 540);
         return { ...waited, text: [...head, "", waited.text].join("\n"), data: { started, ...(waited.data as object) } };

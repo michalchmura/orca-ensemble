@@ -19,6 +19,34 @@ export function writeCurrent(home: string, info: { socket: string; pluginRoot: s
   renameSync(temporary, file);
 }
 
+/** Whether a process is running (signal 0 only checks; EPERM means it runs under another user). */
+export function pidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return (error as { code?: string }).code === "EPERM";
+  }
+}
+
+/**
+ * Writes this plugin's record again when the one there names a process that is gone (a crashed worker, a test copy run
+ * from another folder) or is missing, so `orca-ensemble` and `agent-team` reach a running plugin. A live newer plugin's
+ * record stays. True when it wrote.
+ */
+export function reclaimCurrent(home: string, info: { socket: string; pluginRoot: string; node: string; pid: number }, alive: (pid: number) => boolean = pidAlive): boolean {
+  let recorded: number | null = null;
+  try {
+    const pid = (JSON.parse(readFileSync(currentFile(home), "utf8")) as { pid?: unknown }).pid;
+    recorded = typeof pid === "number" ? pid : null;
+  } catch {
+    recorded = null;
+  }
+  if (recorded === info.pid || (recorded !== null && alive(recorded))) return false;
+  writeCurrent(home, info);
+  return true;
+}
+
 /** Removes the record when this process wrote it (a newer plugin's stays). */
 export function removeCurrent(home: string, pid: number): void {
   try {
@@ -84,6 +112,13 @@ export function installClientCommand(home: string): string {
   writeFileSync(path, CLIENT_SCRIPT, { mode: 0o755 });
   chmodSync(path, 0o755);
   return path;
+}
+
+/** Writes ~/.local/bin/orca-ensemble unless something that isn't this plugin's shim is there; its path, else null. A
+ * headless Orca server has no command palette for "Install the orca-ensemble command", and bots there need it. */
+export function installClientCommandIfFree(home: string): string | null {
+  const path = join(home, ".local", "bin", CLIENT_BIN);
+  return mayWriteShim(path) ? installClientCommand(home) : null;
 }
 
 /** Whether this plugin may write `path`: nothing there yet, or our own regular file (never through a symlink). */

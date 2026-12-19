@@ -80,7 +80,11 @@ orca-ensemble report <lead>        # the run: brief, tasks, what each member did
 orca-ensemble sessions | status <lead> | mode <lead> <mode> | end <lead>
 ```
 
-`start` takes `--preset` (a preset team, by name, id or a unique start of its name; it works in any project, even one without a team file), or `--team` (a team file of the project; a preset name also works when no team file has it), plus `--mode`, `--language` and `--worktree <name>` (a new worktree). Without either it uses the project's only team, else the "Default team for @team" setting; `<lead>` is the id `start` prints, and a prefix is enough. Add `--json` to any command for JSON. Sessions started this way are ordinary sessions: they show in the Ensemble panel and the run report. The command talks to the plugin over a socket only you can open, and it needs Orca running.
+`start` takes `--preset` (a preset team, by name, id or a unique start of its name; it works in any project, even one without a team file), or `--team` (a team file of the project; a preset name also works when no team file has it), plus `--mode`, `--language` and `--worktree <name>` (a new worktree). Without either it uses the project's only team, else the "Default team for @team" setting, else (no team file and no preset at all) the built-in default team, a Claude lead that picks the mode; `<lead>` is the id `start` prints, and a prefix is enough. Add `--json` to any command for JSON. Sessions started this way are ordinary sessions: they show in the Ensemble panel and the run report. The command talks to the plugin over a socket only you can open, and it needs Orca running.
+
+### From an Orca bot
+
+A bot's chat runs in its home folder, which holds only the bot's notes, so Ensemble never puts team files there or starts a lead in it: with a bot's chat focused, the panel says so and turns Start and Teams off. A bot runs a team in one of your projects with `orca-ensemble start <project> --worktree <name> "<request>"`, on the computer the bot runs on (that computer's copy of Ensemble serves it; the plugin installs `~/.local/bin/orca-ensemble` when it starts). `orca-ensemble skill` prints the how-to as a SKILL.md for the bot's `skills/ensemble/` folder ([skills/ensemble/SKILL.md](skills/ensemble/SKILL.md)); see [docs/bots.md](docs/bots.md).
 
 ### How it works
 
@@ -231,7 +235,11 @@ orca-ensemble report <lead>        # 运行情况：简报、任务、每个成�
 orca-ensemble sessions | status <lead> | mode <lead> <模式> | end <lead>
 ```
 
-`start` 用 `--preset` 指定预设团队（写名称、id 或能唯一区分的名称开头；任何项目都能用，没有团队文件的项目也可以），或用 `--team` 指定项目里的团队文件（没有同名团队文件时也接受预设名），另外支持 `--mode`、`--language` 和 `--worktree <名称>`（新建 worktree）。两者都不写时，用项目里唯一的团队，否则用设置里的「@team 默认团队」；`<lead>` 是 `start` 打印的 id，写前缀即可。任何命令加 `--json` 输出 JSON。这样启动的会话和面板里启动的完全一样，会出现在 Ensemble 面板和运行报告里。命令通过只有你本人能打开的 socket 与插件通信，需要 Orca 正在运行。
+`start` 用 `--preset` 指定预设团队（写名称、id 或能唯一区分的名称开头；任何项目都能用，没有团队文件的项目也可以），或用 `--team` 指定项目里的团队文件（没有同名团队文件时也接受预设名），另外支持 `--mode`、`--language` 和 `--worktree <名称>`（新建 worktree）。两者都不写时，用项目里唯一的团队，否则用设置里的「@team 默认团队」，再否则（既没有团队文件也没有预设）用内置默认团队：由 Claude 协调器自己选择模式；`<lead>` 是 `start` 打印的 id，写前缀即可。任何命令加 `--json` 输出 JSON。这样启动的会话和面板里启动的完全一样，会出现在 Ensemble 面板和运行报告里。命令通过只有你本人能打开的 socket 与插件通信，需要 Orca 正在运行。
+
+### 在 Orca 机器人里使用
+
+机器人的对话运行在它的主目录里，那里只存放机器人的笔记，所以 Ensemble 不会在那里放团队文件或启动协调器：聚焦机器人的对话时，面板会说明这一点并关闭「开始」和「团队」。机器人可以在机器人所在的电脑上用 `orca-ensemble start <项目> --worktree <名称> "<需求>"` 在你的某个项目里运行团队（由那台电脑上的 Ensemble 提供服务；插件启动时会安装 `~/.local/bin/orca-ensemble`）。`orca-ensemble skill` 会打印一份 SKILL.md 说明，放进机器人的 `skills/ensemble/` 文件夹即可（[skills/ensemble/SKILL.md](skills/ensemble/SKILL.md)）；详见 [docs/bots.md](docs/bots.md)。
 
 ### 原理
 

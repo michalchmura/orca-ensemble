@@ -18,6 +18,7 @@ import { readPresets, saveTeamFile, teamFiles, teamOfLead, writePresets } from "
 import { modelChoices } from "./model-choices";
 import { baseName, isWslPath } from "../shared/paths";
 import { OrcaModels } from "./orca-models";
+import { BotHomeError, isBotHomePath } from "../shared/bots";
 import { isOwnHost, OtherHostError } from "../shared/hosts";
 
 export interface ApiDeps {
@@ -208,6 +209,12 @@ export function createApi(deps: ApiDeps) {
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
     const focusedHost = context ? await adapter.hostOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
+    // A bot's chat focuses its home (`folder:<id>` in Orca's hidden Bots group, left out of workspace.list), so no
+    // folder comes back for it: say so instead of showing an empty Teams tab. A path under a bots root is a bot home too.
+    const botHome = isBotHomePath(focusedPath);
+    const resolved = !!focusedPath && !botHome;
+    const bot = context && !resolved ? await adapter.botNamed(context.displayName).catch(() => null) : null;
+    const place: "workspace" | "bot" | "unknown" = resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
     const leads = await Promise.all(store.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
@@ -224,6 +231,8 @@ export function createApi(deps: ApiDeps) {
         projectName: focusedProject?.name ?? null,
         projectKind: focusedProject?.kind ?? null,
         hostId: focusedHost,
+        place,
+        bot: place === "bot" ? { name: bot?.name ?? context.displayName, on: bot?.on ?? null } : null,
         agents: agents.filter((row) => row.terminalId).map((row) => ({ terminalId: row.terminalId!, title: row.title, agent: row.agent, state: row.state, role: store.lead(row.terminalId) ? "lead" : store.member(row.terminalId) ? "member" : null })),
       } : null,
       leads,
@@ -282,6 +291,7 @@ export function createApi(deps: ApiDeps) {
    */
   async function onThisHost(path: string | null | undefined, workspaceId?: string | null): Promise<void> {
     notInWsl(path);
+    if (isBotHomePath(path)) throw new BotHomeError();
     const host = await adapter.hostOf({ path, workspaceId });
     if (host) throw new OtherHostError(host);
   }
