@@ -93,6 +93,18 @@ describe("a workspace on an SSH host, seen from the desktop's plugin", () => {
     await expect(api.createTeam({ root: path, name: "web" })).rejects.toThrow(/remote Orca server env-1/);
   });
 
+  it("is told apart from a local workspace at the same path (two Linux machines)", async () => {
+    const path = join(root, "repo");
+    const worker = workerWith([row(path, "local", "p0"), row(path, "ssh:box", "p1")], [project(path, "local", "p0"), project(path, "ssh:box", "p1")]);
+    const adapter = new OrcaAdapter(worker);
+    expect(await adapter.hostOf({ path })).toBeNull();
+    expect(await adapter.hostOf({ workspaceId: `p1::${path}` })).toBe("ssh:box");
+    expect(await adapter.hostOf({ workspaceId: `p0::${path}` })).toBeNull();
+    // By path alone it may be the local one, so the panel can still write there.
+    const made = await apiFor(worker).createTeam({ root: path, name: "web" });
+    expect(existsSync(join(path, made.file))).toBe(true);
+  });
+
   it("leaves the project off the panel's list and marks the focused workspace as on another host", async () => {
     const local = join(root, "local-repo");
     const remote = "/home/me/remote-repo";

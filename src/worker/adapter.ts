@@ -497,10 +497,20 @@ export class OrcaAdapter {
     const split = id?.indexOf("::") ?? -1;
     const idProject = id && split > 0 ? id.slice(0, split) : null;
     const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
-    const row = (id ? workspaces.find((entry) => entry.id === id) : undefined) ?? (path ? workspaces.find((entry) => entry.path === path) : undefined);
-    const projectId = row?.projectId ?? idProject;
-    const project = (projectId ? projects.find((entry) => entry.id === projectId) : undefined) ?? (path ? projects.find((entry) => entry.path === path) : undefined);
-    return [row?.hostId, project?.hostId].find((host): host is string => !isOwnHost(host)) ?? null;
+    const remote = (host: string | null | undefined) => (isOwnHost(host) ? null : host!);
+    const projectHost = (projectId: string | null | undefined) => remote(projects.find((entry) => entry.id === projectId)?.hostId);
+    // The same path can be a local workspace and one on an SSH host (`/home/me/repo` on two Linux machines): by path,
+    // it is another host's only when every match is.
+    const byId = id ? workspaces.filter((entry) => entry.id === id) : [];
+    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path);
+    const ofProject = idProject ? byPath.filter((entry) => entry.projectId === idProject) : [];
+    const rows = byId.length ? byId : ofProject.length ? ofProject : byPath;
+    const hosts = rows.length
+      ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject))
+      : idProject && projects.some((entry) => entry.id === idProject)
+      ? [projectHost(idProject)]
+      : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
+    return hosts.length && hosts.every((host) => host) ? hosts[0]! : null;
   }
 
   async focusedWorkspace(): Promise<{ workspaceId?: string; branch: string; displayName: string; terminals: { id: string; title?: string }[] } | null> {

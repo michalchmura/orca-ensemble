@@ -29,6 +29,8 @@ for a focused remote workspace and hides the Start and Teams tabs there; remote 
 The launch hooks leave a remote agent's launch exactly as it is (as they already did for WSL), and `@team` in a remote
 agent is not taken as a team start.
 
+When the same path is both a local workspace and one on an SSH host (two Linux machines with `/home/me/repo`), a
+lookup by path alone counts it as local; lookups that carry the workspace id (`adopt`, the hooks) tell them apart.
 A failed or empty lookup counts as local, so nothing changes for local workspaces or for Orca builds that don't report
 hosts.
 

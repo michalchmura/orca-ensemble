@@ -9532,10 +9532,14 @@ var OrcaAdapter = class _OrcaAdapter {
     const split = id?.indexOf("::") ?? -1;
     const idProject = id && split > 0 ? id.slice(0, split) : null;
     const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
-    const row = (id ? workspaces.find((entry) => entry.id === id) : void 0) ?? (path ? workspaces.find((entry) => entry.path === path) : void 0);
-    const projectId = row?.projectId ?? idProject;
-    const project = (projectId ? projects.find((entry) => entry.id === projectId) : void 0) ?? (path ? projects.find((entry) => entry.path === path) : void 0);
-    return [row?.hostId, project?.hostId].find((host) => !isOwnHost(host)) ?? null;
+    const remote = (host) => isOwnHost(host) ? null : host;
+    const projectHost = (projectId) => remote(projects.find((entry) => entry.id === projectId)?.hostId);
+    const byId = id ? workspaces.filter((entry) => entry.id === id) : [];
+    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path);
+    const ofProject = idProject ? byPath.filter((entry) => entry.projectId === idProject) : [];
+    const rows = byId.length ? byId : ofProject.length ? ofProject : byPath;
+    const hosts = rows.length ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject)) : idProject && projects.some((entry) => entry.id === idProject) ? [projectHost(idProject)] : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
+    return hosts.length && hosts.every((host) => host) ? hosts[0] : null;
   }
   async focusedWorkspace() {
     return this.orca.host.call("workspace.readContext", {});
