@@ -4,7 +4,8 @@ import { mkdir, readdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { toJson } from "../shared/json";
 import { checkTeam, parseTeam, PresetSchema, serializeTeam, teamFileName, teamTitle, TEAM_SUFFIX, TEAMS_DIR, type Preset, type Team } from "../shared/team";
-import type { OrcaWorker } from "./adapter";
+import { UnknownHostError } from "../shared/hosts";
+import { isFolderHere, type OrcaWorker } from "./adapter";
 import type { LeadSession, TeamSource } from "./store";
 
 export interface TeamFile {
@@ -28,7 +29,16 @@ export async function teamFiles(root: string): Promise<TeamFile[]> {
   return files;
 }
 
-async function ensureIgnored(root: string): Promise<void> {
+/**
+ * Makes a folder inside a workspace, and never the workspace's own: a root that is not there is a path on another machine
+ * (a Mac asked to make `/home/me` fails with ENOTSUP) or a workspace that is gone.
+ */
+export async function makeInside(root: string, folder: string): Promise<void> {
+  if (!isFolderHere(root)) throw new UnknownHostError(root);
+  await mkdir(join(root, folder), { recursive: true });
+}
+
+export async function ensureIgnored(root: string): Promise<void> {
   const ignore = join(root, ".agents", ".gitignore");
   if (!existsSync(ignore)) await writeFile(ignore, "# Ensemble plugin: run report links are local; team files are shared.\nruns/\n").catch(() => undefined);
 }
@@ -37,7 +47,8 @@ async function ensureIgnored(root: string): Promise<void> {
 export async function saveTeamFile(root: string, team: Team, file?: string): Promise<string> {
   const checked = checkTeam(team);
   if (!checked.ok) throw new Error(checked.errors.join("\n"));
-  await mkdir(join(root, TEAMS_DIR), { recursive: true });
+  if (file !== undefined && (!file.startsWith(`${TEAMS_DIR}/`) || !file.endsWith(TEAM_SUFFIX) || file.split(/[\\/]/).includes(".."))) throw new Error(`Not a team file: ${file}`);
+  await makeInside(root, TEAMS_DIR);
   await ensureIgnored(root);
   let relative = file;
   if (!relative) {

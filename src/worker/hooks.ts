@@ -98,6 +98,8 @@ export interface HookDeps {
   platform?: NodeJS.Platform;
   /** The host a workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`), else null. */
   hostOf?: (where: { workspaceId?: string | null; path?: string | null }) => Promise<string | null>;
+  /** Whether a workspace is shown to be on the plugin's own machine; an agent elsewhere can't be made a lead. */
+  isHere?: (where: { workspaceId?: string | null; path?: string | null }) => Promise<boolean>;
   /** Seeds an OpenCode 2 session within the launch hook's budget; returns the session id (or details), or null to continue without it. */
   seedOpenCodeSession?: (input: { executable: string; cwd: string | null; env: Record<string, string>; prompt: string; model?: string; effort?: string; openCodeAgent?: string; timeoutMs?: number }) => Promise<OpenCodeSeedResult>;
 }
@@ -589,6 +591,7 @@ export async function onAgentPrompt(deps: HookDeps, event: { agent: string | nul
   if (!place || ((deps.platform ?? process.platform) === "win32" && isWslPath(place.path))) return null;
   // Nor can one on another host, whose launch was left alone too.
   if (await otherHost(deps, place)) return null;
+  if (deps.isHere && !(await deps.isHere(place).catch(() => false))) return null;
   const made = await nativeLead(deps, { terminalId: event.terminalId, workspaceId: place.workspaceId, path: place.path, agent: event.agent ?? "claude", directive });
   if (!made) return null;
   await deps.store.setLead(made.session);

@@ -110,6 +110,7 @@ describe("the panel's state for a focused bot chat", () => {
   });
 
   it("stays a workspace for a project's checkout, and doesn't ask for bots then", async () => {
+    mkdirSync(repoPath());
     const { api, cliCalls } = apiFor(workerWith([repoRow()], [repoProject()], { workspaceId: `p1::${repoPath()}`, displayName: "repo" }), botList);
     expect((await api.state()).focused).toMatchObject({ place: "workspace", path: repoPath(), projectId: "p1", bot: null });
     expect(cliCalls.filter((args) => args[0] === "bot")).toEqual([]);

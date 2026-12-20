@@ -310,9 +310,9 @@ function EmptyBlock({ icon, text, action, field }: { icon: string; text: string;
 
 /**
  * The team editor. `variant` "preset" edits one of the plugin's presets: the session saves it instead of a file, there
- * is no "Save as preset", and `onBack` leaves for the Teams tab.
+ * is no "Save as preset". In the panel, `onBack` leaves for the Teams tab and `projectPath` is the project to start in.
  */
-export function Editor({ session, variant = "file", onBack }: { session: DocSession; variant?: "file" | "preset"; onBack?(): void }) {
+export function Editor({ session, variant = "file", projectPath, onBack }: { session: DocSession; variant?: "file" | "preset"; projectPath?: string; onBack?(): void }) {
   const isPreset = variant === "preset";
   const first = session.value;
   const [broken, setBroken] = useState<BrokenDraft | null>(first.kind === "broken" ? first : null);
@@ -523,7 +523,7 @@ export function Editor({ session, variant = "file", onBack }: { session: DocSess
         <header className="te-bar">
           <div className="te-bar-in">
             <div className="te-crumb">
-              {isPreset && onBack ? <button type="button" className="te-tool" title={t("editor.backToTeams")} aria-label={t("editor.backToTeams")} onClick={onBack}><Icon name="arrow-left" size={14} /></button> : null}
+              {onBack ? <button type="button" className="te-tool" title={t("editor.backToTeams")} aria-label={t("editor.backToTeams")} onClick={onBack}><Icon name="arrow-left" size={14} /></button> : null}
               <span className="te-logo"><Icon name={isPreset ? "star" : "users"} size={14} /></span>
               <span className="te-crumb-kind">{t(isPreset ? "editor.presetKind" : "editor.kind")}</span>
               <Icon name="right" size={12} style={{ opacity: 0.5 }} />
@@ -671,6 +671,7 @@ export function Editor({ session, variant = "file", onBack }: { session: DocSess
 
         {starting ? (
           <StartModal
+            projectPath={projectPath}
             team={team}
             check={check}
             onClose={() => setStarting(false)}

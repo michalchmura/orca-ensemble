@@ -8,7 +8,10 @@ import { Button, Icon, Segmented, Spinner } from "./kit";
 import { call, onChanged, orca } from "./orca";
 import { SessionTab } from "./panel/session";
 import { StartTab } from "./panel/start";
+import { FileEditor, type EditedFile } from "./panel/file-editor";
+import { OtherHostNotice } from "./panel/other-host";
 import { PresetEditor } from "./panel/preset-editor";
+import { atProject, pickedProject } from "./panel/server-place";
 import { TeamsTab } from "./panel/teams";
 import { reloadTeamFiles } from "./panel/team-files";
 import type { Preset } from "../shared/team";
@@ -62,10 +65,14 @@ function useAppState(): { state: AppState | null; error: string | null; refresh(
 }
 
 function App() {
-  const { state, error, refresh } = useAppState();
+  const { state: raw, error, refresh } = useAppState();
+  // On an Orca server, the project picked stands in for the focused workspace.
+  const [project, setProject] = useState<string | null>(null);
+  const state = useMemo(() => (raw ? atProject(raw, project) : null), [raw, project]);
   const [tab, setTab] = useState<Tab>("session");
   const [selected, setSelected] = useState<string | null>(null);
   const [editingPreset, setEditingPreset] = useState<Preset | null>(null);
+  const [editingFile, setEditingFile] = useState<EditedFile | null>(null);
   const focusedPath = state?.focused?.path ?? null;
   // A workspace on another host (SSH, a remote Orca server): teams can't start or be edited there from this plugin.
   const remote = state?.focused?.hostId ?? null;
@@ -102,7 +109,11 @@ function App() {
 
   // A preset fills the panel while it is edited; leaving returns to the Teams tab with the saved list.
   if (editingPreset) {
-    return <PresetEditor preset={editingPreset} onClose={() => { setEditingPreset(null); refresh(); }} />;
+    return <PresetEditor preset={editingPreset} projectPath={state.server ? state.focused?.path ?? undefined : undefined} onClose={() => { setEditingPreset(null); refresh(); }} />;
+  }
+
+  if (editingFile) {
+    return <FileEditor edited={editingFile} onClose={() => { setEditingFile(null); refresh(); reloadTeamFiles(); }} />;
   }
 
   return (
@@ -118,6 +129,15 @@ function App() {
           </div>
           <Button icon="refresh" variant="ghost" size="sm" title={t("app.retry")} onClick={() => { refresh(); reloadTeamFiles(); }} />
         </div>
+        {state.server ? (
+          <label className="stack" style={{ "--gap": "4px" } as React.CSSProperties}>
+            <span className="label">{t("app.server.project", { server: state.server })}</span>
+            <select className="select" value={pickedProject(state, project)?.path ?? ""} onChange={(event) => setProject(event.target.value || null)}>
+              <option value="">{t(state.projects.length ? "app.server.pick" : "app.server.noProjects")}</option>
+              {state.projects.map((entry) => <option key={entry.id} value={entry.path}>{entry.name} · {entry.path}</option>)}
+            </select>
+          </label>
+        ) : null}
         <Segmented<Tab>
           stretch
           value={shown}
@@ -128,9 +148,7 @@ function App() {
           ]}
         />
         {remote ? (
-          <div className="callout small" role="status" style={{ "--tone": "var(--warn)" } as React.CSSProperties}>
-            {t("app.otherHost", { host: remote })}
-          </div>
+          <OtherHostNotice focused={state.focused!} />
         ) : place === "bot" ? (
           <div className="callout small stack" role="status" style={{ "--gap": "4px", "--tone": "var(--warn)" } as React.CSSProperties}>
             <span>{state.focused?.bot?.on ? t("app.botChatOn", { bot: state.focused.bot.name, on: state.focused.bot.on }) : t("app.botChat", { bot: state.focused?.bot?.name ?? state.focused?.name ?? "" })}</span>
@@ -138,7 +156,7 @@ function App() {
           </div>
         ) : place === "unknown" ? (
           <div className="callout small" role="status" style={{ "--tone": "var(--warn)" } as React.CSSProperties}>
-            {t("app.unknownPlace", { name: state.focused?.name ?? "" })}
+            {state.focused?.silent?.length ? t("app.server.silent", { name: state.focused.name, server: state.focused.silent.join(", ") }) : t("app.unknownPlace", { name: state.focused?.name ?? "" })}
           </div>
         ) : null}
         {state.pluginReady.problems.length ? (
@@ -149,9 +167,9 @@ function App() {
         ) : null}
       </div>
       <div className="pad">
-        {shown === "session" ? <SessionTab state={state} selected={selected} onSelect={setSelected} onStart={() => setTab("start")} refresh={refresh} /> : null}
+        {shown === "session" ? <SessionTab state={state} selected={selected} onSelect={setSelected} onStart={blocked ? null : () => setTab("start")} refresh={refresh} /> : null}
         {shown === "start" ? <StartTab state={state} onStarted={(terminalId) => { setSelected(terminalId); setTab("session"); refresh(); }} /> : null}
-        {shown === "teams" ? <TeamsTab state={state} refresh={refresh} onEditPreset={setEditingPreset} /> : null}
+        {shown === "teams" ? <TeamsTab state={state} refresh={refresh} onEditPreset={setEditingPreset} onEditFile={setEditingFile} /> : null}
       </div>
     </div>
   );

@@ -1,6 +1,7 @@
 // What the panel, the team editor and the run report ask the worker for (`plugin.request`).
 import { existsSync } from "node:fs";
-import { mkdir, writeFile } from "node:fs/promises";
+import { writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { excerpt, taskOf, type Run } from "../shared/collab";
 import { effectiveMode, inLanguage, isPromptLanguage, isTeamMode, languageFromLocale, PLUGIN_MESSAGE_PREFIX, type PromptLanguage, type TeamMode } from "../shared/modes";
@@ -14,12 +15,13 @@ import { surfaceOf, type Surface } from "../shared/agents";
 import { LaunchRefused, type LaunchNote } from "./adapter";
 import { advance, endLead, resolveModel } from "./collab";
 import { newLaunchId, type LeadSession, type Store, type TeamSource } from "./store";
-import { readPresets, saveTeamFile, teamFiles, teamOfLead, writePresets } from "./teams";
+import { ensureIgnored, makeInside, readPresets, saveTeamFile, teamFiles, teamOfLead, writePresets } from "./teams";
 import { modelChoices } from "./model-choices";
 import { baseName, isWslPath } from "../shared/paths";
 import { OrcaModels } from "./orca-models";
 import { BotHomeError, isBotHomePath } from "../shared/bots";
-import { isOwnHost, OtherHostError } from "../shared/hosts";
+import { isOwnHost, OtherHostError, UnknownHostError } from "../shared/hosts";
+import { openCommand, ServerPanels } from "./servers";
 
 export interface ApiDeps {
   /** An agent's state, events first, then a probe of its terminal. */
@@ -139,9 +141,8 @@ async function leadView(deps: ApiDeps & { live: (terminalId: string) => string |
 /** Writes the small file the run report opens on, in the lead's checkout, and returns its path there. */
 async function runReportFile(lead: LeadSession, runId: string): Promise<string> {
   const relative = `.agents/runs/${runId}.team-run.json`;
-  await mkdir(join(lead.path, ".agents", "runs"), { recursive: true });
-  const ignore = join(lead.path, ".agents", ".gitignore");
-  if (!existsSync(ignore)) await writeFile(ignore, "# Ensemble plugin: run report links are local; team files are shared.\nruns/\n").catch(() => undefined);
+  await makeInside(lead.path, ".agents/runs");
+  await ensureIgnored(lead.path);
   await writeFile(join(lead.path, relative), JSON.stringify({ agentTeamRun: runId, note: "Opens the Ensemble run report. The run itself is kept by the plugin." }, null, 2) + "\n");
   return relative;
 }
@@ -208,13 +209,15 @@ export function createApi(deps: ApiDeps) {
     const focusedPath = focusedRow?.path ?? (focusedId?.includes("::") ? focusedId.slice(focusedId.indexOf("::") + 2) : null);
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
-    const focusedHost = context ? await adapter.hostOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
+    // A workspace on a paired Orca server has the focus with its id and path there, though neither list has it.
+    const where = context ? await adapter.placeOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
+    const other = where?.kind === "other" ? where : null;
     // A bot's chat focuses its home (`folder:<id>` in Orca's hidden Bots group, left out of workspace.list), so no
     // folder comes back for it: say so instead of showing an empty Teams tab. A path under a bots root is a bot home too.
     const botHome = isBotHomePath(focusedPath);
-    const resolved = !!focusedPath && !botHome;
-    const bot = context && !resolved ? await adapter.botNamed(context.displayName).catch(() => null) : null;
-    const place: "workspace" | "bot" | "unknown" = resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
+    const resolved = !!focusedPath && !botHome && where?.kind !== "unknown";
+    const bot = context && !resolved && !other?.server ? await adapter.botNamed(context.displayName).catch(() => null) : null;
+    const place: "workspace" | "bot" | "unknown" = other?.workspace?.bot ? "bot" : resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
     const leads = await Promise.all(store.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
@@ -230,9 +233,11 @@ export function createApi(deps: ApiDeps) {
         projectPath: focusedProject?.path ?? null,
         projectName: focusedProject?.name ?? null,
         projectKind: focusedProject?.kind ?? null,
-        hostId: focusedHost,
+        hostId: other?.hostId ?? null,
+        server: other?.server ? { id: other.server.id, name: other.server.name, worktreeId: other.workspace?.worktreeId ?? null, command: openCommand() } : null,
+        silent: where?.kind === "unknown" ? where.silent.map((server) => server.name) : [],
         place,
-        bot: place === "bot" ? { name: bot?.name ?? context.displayName, on: bot?.on ?? null } : null,
+        bot: place === "bot" ? { name: other?.workspace?.bot ?? bot?.name ?? context.displayName, on: other?.server?.name ?? bot?.on ?? null } : null,
         agents: agents.filter((row) => row.terminalId).map((row) => ({ terminalId: row.terminalId!, title: row.title, agent: row.agent, state: row.state, role: store.lead(row.terminalId) ? "lead" : store.member(row.terminalId) ? "member" : null })),
       } : null,
       leads,
@@ -241,6 +246,7 @@ export function createApi(deps: ApiDeps) {
       presets: await readPresets(orca),
       settings,
       locale: deps.locale(),
+      server: adapter.onServer ? hostname() : null,
       pluginReady: { cli: adapter.cliPath !== null, problems: deps.problems() },
     };
   }
@@ -285,15 +291,17 @@ export function createApi(deps: ApiDeps) {
   }
 
   /**
-   * Refuses a workspace on another host (SSH, a remote Orca server): the plugin runs beside the Orca that serves it, so
-   * it can't write team files there or be reached by agents there. A plugin hosted on that server itself sees the
-   * server's workspaces as local and goes on.
+   * Refuses a workspace that is not shown to be on the machine the plugin runs on (SSH, a paired Orca server, or a folder
+   * that isn't here): the plugin can't write team files there or be reached by agents there. A plugin hosted on that
+   * server itself sees the server's workspaces as local and goes on.
    */
   async function onThisHost(path: string | null | undefined, workspaceId?: string | null): Promise<void> {
     notInWsl(path);
     if (isBotHomePath(path)) throw new BotHomeError();
-    const host = await adapter.hostOf({ path, workspaceId });
-    if (host) throw new OtherHostError(host);
+    if (!path && !workspaceId) return;
+    const place = await adapter.placeOf({ path, workspaceId });
+    if (place.kind === "other") throw new OtherHostError(place.hostId, place.server?.name);
+    if (place.kind === "unknown") throw new UnknownHostError(path, place.silent.map((server) => server.name));
   }
 
   /** Starts a lead in a workspace (existing, or a new worktree of a project) on a team, with the user's request. */
@@ -397,6 +405,12 @@ export function createApi(deps: ApiDeps) {
     const run = store.get(input.runId);
     const lead = run ? store.lead(run.leadAgentId) : undefined;
     if (!run || !lead) return { ok: false, error: "The run was not found." };
+    if (adapter.onServer) return { ok: false, error: "An Orca server has no editor to open the report in; the panel shows the run." };
+    try {
+      await onThisHost(lead.path);
+    } catch (error) {
+      return { ok: false, error: (error as Error).message };
+    }
     const file = await runReportFile(lead, run.id);
     const workspaces = await adapter.listWorkspaces().catch(() => []);
     const ids = [...new Set([workspaces.find((row) => row.path === lead.path)?.id, lead.workspaceId].filter((id): id is string => !!id))];
@@ -424,8 +438,12 @@ export function createApi(deps: ApiDeps) {
     }
   }
 
+  const serverPanels = new ServerPanels((args, timeoutMs) => adapter.runCli(args, timeoutMs), adapter.servers);
+
   return {
     state,
+    /** Shows Ensemble's own panel on a paired server, for the server's workspace that has the focus. */
+    openOnServer: async (input: { environment: string; worktreeId: string }) => serverPanels.open(input),
     openTeamFile: async ({ root, file }: { root: string; file: string }) => openFileAt(root, file),
     /** Starts a planner agent that reads the project and writes a team file, opened in the team editor when done. */
     planTeam: async ({ root, goal, name, language, agent, model }: { root: string; goal: string; name: string; language?: PromptLanguage; agent?: string; model?: string }) => {
@@ -446,6 +464,8 @@ export function createApi(deps: ApiDeps) {
       const preset = presetId ? (await readPresets(orca)).find((entry) => entry.id === presetId) : undefined;
       const team: Team = preset ? { ...structuredClone(preset.team), name: name.trim() || teamTitle(preset.team), preset: { id: preset.id, name: teamTitle(preset.team) } } : { ...blankTeam(name.trim()), language: undefined };
       const file = await saveTeamFile(root, team);
+      // A server has no editor: its panel edits the file itself.
+      if (adapter.onServer) return { file, opened: false };
       const opened = await openFileAt(root, file);
       return { file, opened: opened.ok, error: opened.error };
     },
