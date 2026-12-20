@@ -356,3 +356,37 @@ describe("the launch hooks for a workspace on another host", () => {
     expect(store.lead("t1")).toBeUndefined();
   });
 });
+
+describe("the server's panel in a paired desktop's window", () => {
+  const server = () => {
+    const path = join(root, "repo");
+    const other = join(root, "other");
+    for (const dir of [path, other]) mkdirSync(dir);
+    // Orca lists a bot's home beside the workspaces.
+    const bot = join(root, ".orca", "bots", "helper");
+    mkdirSync(bot, { recursive: true });
+    const worker = workerWith([row(path, "local"), row(other, "local", "p2"), row(bot, "local", "p3")], [project(path, "local"), project(other, "local", "p2")]);
+    return { api: apiFor(worker), path, other, bot, viewer: { workspaceId: `p1::${path}` } };
+  };
+
+  it("works on the workspace that window shows, and on a picked project when it shows none of the server's", async () => {
+    const { api, path, bot, viewer } = server();
+    const shown = await api.state({}, viewer);
+    expect(shown.focused).toMatchObject({ path, place: "workspace", projectPath: path, hostId: null });
+    expect(shown).toMatchObject({ viewer: true, server: expect.any(String) });
+    for (const workspaceId of ["folder:bot-home", `p3::${bot}`]) {
+      expect(await api.state({}, { workspaceId })).toMatchObject({ focused: null, viewer: false, server: expect.any(String) });
+    }
+  });
+
+  it("hands a file to that window, only for the workspace it shows", async () => {
+    const { api, path, other, viewer } = server();
+    const made = await api.createTeam({ root: path, name: "web" }, viewer);
+    expect(made).toMatchObject({ opened: true, show: { method: "editor.open", params: { workspaceId: `p1::${path}`, path: made.file } } });
+    expect(existsSync(join(path, made.file))).toBe(true);
+    const elsewhere = await api.openTeamFile({ root: other, file: ".agents/teams/web.team.json" }, viewer);
+    expect(elsewhere).toMatchObject({ ok: false, error: expect.stringMatching(/Open the workspace/) });
+    expect(elsewhere.show).toBeUndefined();
+    expect(await api.focus({ terminalId: "t1" }, viewer)).toEqual({ ok: true, show: { method: "terminal.focus", params: { terminalId: "t1" } } });
+  });
+});

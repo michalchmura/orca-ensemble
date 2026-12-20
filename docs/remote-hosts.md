@@ -53,9 +53,30 @@ So the guard found no row, and "not listed" counted as "local": the Mac ran `mkd
 each (`src/worker/servers.ts`). `worktree ps` without `--environment` is no substitute: its `omittedHostIds` can be empty
 although a server is paired.
 
+## The server's Ensemble in Orca's window
+
+With the fork's Orca app on the Mac and the fork's server (both with
+[patch 0006](https://github.com/michalchmura/orca#server-plugin-panels-in-the-window)) and Ensemble on both, the
+[MC] Ensemble tab shows the server's own Ensemble while one of the server's workspaces or bots has the focus. There is no
+terminal tab, link or browser.
+
+- Session, Start and Teams work on the focused workspace and its project. Beside a bot's chat, whose home holds notes
+  only, a **Project** menu picks one, and team files are edited in the panel.
+- Team files and full run reports open as tabs in the main area, for the workspace that is open there. Starting a team in
+  that workspace, or clicking its lead or a member, brings up its tab. A start in a new worktree leaves you where you are.
+- Everything runs in the server's worker with the permissions approved on the server.
+
+How it works: the frames carry `<meta name="orca-paired-server" content="1">` (`build.mjs`). Orca then loads them from the
+server and puts the workspace that window shows in each request's `panel.viewer`, which `state` uses as the focus
+(`src/worker/api.ts`). The worker has no window, so it answers with `show`, and the panel passes that to Orca
+(`call` in `src/ui/orca.ts`).
+
+When the server can't supply its panel, Orca says why above the Mac's own panel, which then works as described next.
+
 ## A paired server's workspace in the panel
 
-On the Mac, the panel names the server and offers **Open Ensemble on &lt;server&gt;**. The button:
+This is what the official Orca app shows, and the fork's app for a server without patch 0006. On the Mac, the panel names
+the server and offers **Open Ensemble on &lt;server&gt;**. The button:
 
 1. checks that the server has Ensemble and can show its panel (`orca plugin list` and `orca plugin open`, with
    `--environment`), and otherwise says what is missing and which command installs it;
@@ -84,6 +105,8 @@ A server has no window, so nothing has the focus and there are no editors. There
 - opens team files in its own team editor, which writes the file when you edit;
 - leaves out "Make a running agent the lead" and "Open full report" (the Session tab shows the run).
 
+Shown in a paired desktop's window, it follows that window's workspace instead (above).
+
 ## What still does not work
 
 - **Plain SSH workspaces stay refused.** An `ssh:` workspace is driven by the desktop over SSH, with no Orca server and
@@ -101,5 +124,8 @@ A server has no window, so nothing has the focus and there are no editors. There
   panel's state, the button's steps and the hooks.
 - Two headless servers on one Linux box, one paired with the other: refusal, the server not answering, the terminal with
   the link, and the server's panel driven in a browser (pick a project, create and edit a team).
+- The fork's Electron app on Linux, paired with a throwaway fork server: the panel, the team editor and the run report in
+  the window, a delegation run on Claude Haiku from start to report, a bot's chat, a dropped connection, and a server with
+  another version, without the plugin, with an older plugin, and with Orca 1.4.315-nq.2 (where the button still works).
 - Only a Mac can show: that Orca brings the server's new terminal tab to the front, and that Cmd-clicking the link
   forwards the port.

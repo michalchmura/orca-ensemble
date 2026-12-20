@@ -1,6 +1,7 @@
 // The frame's link to Orca and to the plugin's worker. Orca defines a frozen `window.orca` before any plugin code runs.
 import { toJson } from "../shared/json";
 import { languageFromLocale, type PromptLanguage } from "../shared/modes";
+import type { ShownInViewer } from "../shared/views";
 import type { Api } from "../worker/api";
 
 interface OrcaFrame {
@@ -27,13 +28,23 @@ declare global {
 export const orca = (): OrcaFrame => window.orca;
 
 type Handlers = Api;
-type Input<K extends keyof Handlers> = Parameters<Handlers[K]> extends [infer I, ...unknown[]] ? I : Record<string, never>;
+type Input<K extends keyof Handlers> = Parameters<Handlers[K]> extends [(infer I)?, ...unknown[]] ? I : Record<string, never>;
 type Output<K extends keyof Handlers> = Awaited<ReturnType<Handlers[K]>>;
 
 /** Calls the plugin's worker; starts it if needed. */
-export function call<K extends keyof Handlers>(name: K, input?: Input<K>, timeoutMs = 60_000): Promise<Output<K>> {
+export async function call<K extends keyof Handlers>(name: K, input?: Input<K>, timeoutMs = 60_000): Promise<Output<K>> {
   // Orca accepts only plain JSON here; an unset optional field (`undefined`) would fail the request with "Invalid input".
-  return window.orca.plugin.request<Output<K>>(`api.${String(name)}`, toJson({ ...(input ?? {}), locale: window.orca.locale }), { timeoutMs });
+  const output = await window.orca.plugin.request<Output<K>>(`api.${String(name)}`, toJson({ ...(input ?? {}), locale: window.orca.locale }), { timeoutMs });
+  const show = (output as ShownInViewer | null)?.show;
+  if (!show) return output;
+  // The panel of a paired Orca server, shown in this desktop's window: the server's worker has no window, so the panel
+  // asks Orca, which opens the server's file or tab here.
+  try {
+    await window.orca.host.call(show.method, show.params);
+    return output;
+  } catch (reason) {
+    return { ...output, ok: false, opened: false, error: reason instanceof Error ? reason.message : String(reason) };
+  }
 }
 
 /** Runs `handler` whenever the worker reports a change (runs, sessions, presets). */

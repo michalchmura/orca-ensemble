@@ -81,6 +81,7 @@ export const STRINGS = {
     "shared": "Shared board",
     "isolated": "Members work alone",
     "reports": "Report to the lead",
+    "handoff": "Passed between members",
     "solo": "No members"
    },
    "runtime": {
@@ -746,6 +747,7 @@ export const STRINGS = {
     "shared": "共享黑板",
     "isolated": "成员各自完成",
     "reports": "只向协调器汇报",
+    "handoff": "成员之间交接",
     "solo": "不启动成员"
    },
    "runtime": {
@@ -1408,6 +1410,7 @@ export const STRINGS = {
     "shared": "共享黑板",
     "isolated": "成員各自完成",
     "reports": "只向協調者回報",
+    "handoff": "成員之間交接",
     "solo": "不啟動成員"
    },
    "runtime": {
