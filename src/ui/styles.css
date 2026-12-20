@@ -98,11 +98,11 @@ pre { margin: 0; white-space: pre-wrap; word-break: break-word; }
 .select { appearance: none; padding-right: 26px; background-image: linear-gradient(45deg, transparent 50%, var(--muted-fg) 50%), linear-gradient(135deg, var(--muted-fg) 50%, transparent 50%); background-position: calc(100% - 13px) 50%, calc(100% - 8px) 50%; background-size: 5px 5px; background-repeat: no-repeat; }
 .field { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .field > .hint { font-size: 11px; color: var(--muted-fg); }
-.seg { display: inline-flex; padding: 2px; gap: 2px; border-radius: var(--radius); background: var(--muted); border: 1px solid var(--border); max-width: 100%; overflow-x: auto; }
+.seg { display: inline-flex; flex-wrap: wrap; padding: 2px; gap: 2px; border-radius: var(--radius); background: var(--muted); border: 1px solid var(--border); max-width: 100%; }
 .seg button { border: 0; background: transparent; padding: 4px 10px; border-radius: calc(var(--radius) - 3px); cursor: pointer; color: var(--muted-fg); font-weight: 550; white-space: nowrap; }
 .seg button.on { background: var(--card); color: var(--fg); box-shadow: 0 1px 2px rgb(0 0 0 / .18); }
 .seg button:disabled { cursor: default; opacity: .55; }
-.seg.stretch { display: flex; } .seg.stretch button { flex: 1; }
+.seg.stretch { display: flex; } .seg.stretch button { flex: 1 0 auto; }
 .chip { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 9px; border-radius: 999px; border: 1px solid var(--border); background: var(--card); cursor: pointer; font-size: 12px; white-space: nowrap; max-width: 100%; }
 .chip.on { border-color: var(--chip, var(--primary)); background: color-mix(in srgb, var(--chip, var(--primary)) 16%, transparent); font-weight: 600; }
 .chip:disabled { cursor: default; opacity: .55; }

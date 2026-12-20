@@ -13370,12 +13370,14 @@ function createApi(deps) {
   }
   let probeCache = /* @__PURE__ */ new Map();
   const liveState = (terminalId) => adapter.stateOf(terminalId) ?? probeCache.get(terminalId) ?? null;
-  async function state() {
+  const isViewed = (viewer, row) => row.id === viewer.workspaceId || !!viewer.workspaceId?.endsWith(`::${row.path}`);
+  async function state(_input, viewer) {
     await store2.load();
     const settings = await deps.settings();
-    const context = await adapter.focusedWorkspace().catch(() => null);
-    const focusedId = context?.workspaceId ?? null;
     const workspaces = await adapter.listWorkspaces().catch(() => []);
+    const viewed = viewer ? workspaces.find((row) => isViewed(viewer, row) && !isBotHomePath(row.path)) : void 0;
+    const context = viewer ? viewed ? { workspaceId: viewed.id, displayName: viewed.name, branch: viewed.branch ?? "" } : null : await adapter.focusedWorkspace().catch(() => null);
+    const focusedId = context?.workspaceId ?? null;
     await refreshStates(workspaces).catch(() => void 0);
     await probeStates().catch(() => void 0);
     const focusedRow = focusedId ? workspaces.find((row) => row.id === focusedId || focusedId.endsWith(`::${row.path}`)) : void 0;
@@ -13416,7 +13418,8 @@ function createApi(deps) {
       presets: await readPresets(orca2),
       settings,
       locale: deps.locale(),
-      server: adapter.onServer ? hostname() : null,
+      server: adapter.onServer || viewer ? hostname() : null,
+      viewer: !!viewed,
       pluginReady: { cli: adapter.cliPath !== null, problems: deps.problems() }
     };
   }
@@ -13545,17 +13548,18 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
     const notified = await adapter.send(input.terminalId, text2);
     return { ok: true, notified };
   }
-  async function openReport(input) {
+  async function openReport(input, viewer) {
     const run = store2.get(input.runId);
     const lead = run ? store2.lead(run.leadAgentId) : void 0;
     if (!run || !lead) return { ok: false, error: "The run was not found." };
-    if (adapter.onServer) return { ok: false, error: "An Orca server has no editor to open the report in; the panel shows the run." };
+    if (adapter.onServer && !viewer) return { ok: false, error: "An Orca server has no editor to open the report in; the panel shows the run." };
     try {
       await onThisHost(lead.path);
     } catch (error2) {
       return { ok: false, error: error2.message };
     }
     const file = await runReportFile(lead, run.id);
+    if (viewer) return fileForViewer(viewer, lead.path, file);
     const workspaces = await adapter.listWorkspaces().catch(() => []);
     const ids = [...new Set([workspaces.find((row) => row.path === lead.path)?.id, lead.workspaceId].filter((id) => !!id))];
     for (const workspaceId of ids) {
@@ -13567,7 +13571,14 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
     }
     return { ok: false, error: "Orca could not open the run report." };
   }
-  async function openFileAt(root, file) {
+  async function fileForViewer(viewer, root, file) {
+    const row = (await adapter.listWorkspaces().catch(() => [])).find((entry) => entry.path === root);
+    if (!row) return { ok: false, error: "That checkout is not a workspace in Orca." };
+    if (!isViewed(viewer, row)) return { ok: false, error: `Open the workspace ${row.name} in Orca first, then open this again.` };
+    return { ok: true, show: { method: "editor.open", params: { workspaceId: row.id, path: file } } };
+  }
+  async function openFileAt(root, file, viewer) {
+    if (viewer) return fileForViewer(viewer, root, file);
     const workspaces = await adapter.listWorkspaces().catch(() => []);
     const row = workspaces.find((entry) => entry.path === root);
     if (!row) return { ok: false, error: "That checkout is not a workspace in Orca." };
@@ -13583,7 +13594,7 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
     state,
     /** Shows Ensemble's own panel on a paired server, for the server's workspace that has the focus. */
     openOnServer: async (input) => serverPanels.open(input),
-    openTeamFile: async ({ root, file }) => openFileAt(root, file),
+    openTeamFile: async ({ root, file }, viewer) => openFileAt(root, file, viewer),
     /** Starts a planner agent that reads the project and writes a team file, opened in the team editor when done. */
     planTeam: async ({ root, goal, name: name2, language, agent, model }) => {
       await onThisHost(root);
@@ -13599,14 +13610,14 @@ ${prompt}`, focus: false });
       if (!store2.planner(terminalId)) await store2.setPlanner({ terminalId, root, file, goal, status: "planning", errors: [], startedAt: (/* @__PURE__ */ new Date()).toISOString(), endedAt: null });
       return { terminalId, file };
     },
-    createTeam: async ({ root, name: name2, presetId }) => {
+    createTeam: async ({ root, name: name2, presetId }, viewer) => {
       await onThisHost(root);
       const preset = presetId ? (await readPresets(orca2)).find((entry) => entry.id === presetId) : void 0;
       const team = preset ? { ...structuredClone(preset.team), name: name2.trim() || teamTitle(preset.team), preset: { id: preset.id, name: teamTitle(preset.team) } } : { ...blankTeam(name2.trim()), language: void 0 };
       const file = await saveTeamFile(root, team);
-      if (adapter.onServer) return { file, opened: false };
-      const opened = await openFileAt(root, file);
-      return { file, opened: opened.ok, error: opened.error };
+      if (adapter.onServer && !viewer) return { file, opened: false };
+      const opened = await openFileAt(root, file, viewer);
+      return { file, opened: opened.ok, error: opened.error, show: opened.show };
     },
     session: async ({ terminalId }) => {
       const lead = store2.lead(terminalId);
@@ -13621,9 +13632,14 @@ ${prompt}`, focus: false });
     setMode,
     confirmBrief,
     openReport,
-    start,
+    // A start in the workspace a paired desktop shows brings the lead's tab up there, as a local start does.
+    start: async (input, viewer) => {
+      const started = await start(input);
+      return viewer && !input.newWorkspace ? { ...started, show: { method: "terminal.focus", params: { terminalId: started.terminalId } } } : started;
+    },
     adopt,
-    focus: async ({ terminalId }) => {
+    focus: async ({ terminalId }, viewer) => {
+      if (viewer) return { ok: true, show: { method: "terminal.focus", params: { terminalId } } };
       await adapter.focusTerminal(terminalId);
       return { ok: true };
     },
@@ -14365,9 +14381,9 @@ async function activate(orca2) {
   };
   const api = createApi({ adapter, store: store2, settings, locale: () => locale, problems: () => problems });
   for (const [name2, handler] of Object.entries(api)) {
-    orca2.panels.handle(`api.${name2}`, async (input) => {
+    orca2.panels.handle(`api.${name2}`, async (input, context) => {
       if (input && typeof input.locale === "string") locale = input.locale;
-      return toJson(await handler(input ?? {}));
+      return toJson(await handler(input ?? {}, context?.panel?.viewer));
     });
   }
   let pending = null;

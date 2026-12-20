@@ -111,7 +111,7 @@ Orca plugins can't give agents new tools, so the plugin puts a command, `agent-t
 - **Orca 1.4.259 or later** (plugin host API 1.9). Older Orca can't load this plugin.
 - Node.js on the PATH for the `agent-team` command (Orca's bundled runtime is used as a fallback).
 - Agents in **terminal mode**. Orca's Chat UI sessions don't run launch hooks, so `@team` and `agent-team` work only in terminal agents; the panel always starts terminal agents.
-- Workspaces on the machine the plugin runs on. The desktop plugin never writes to SSH and remote-server workspaces (the panel hides Start and Teams there). For a paired Orca server that hosts plugins ([michalchmura/orca](https://github.com/michalchmura/orca/releases)), the panel offers the server's own Ensemble panel, which opens in the browser; see [docs/remote-hosts.md](docs/remote-hosts.md).
+- Workspaces on the machine the plugin runs on. The desktop plugin never writes to SSH and remote-server workspaces (the panel hides Start and Teams there). For a paired Orca server that hosts plugins ([michalchmura/orca](https://github.com/michalchmura/orca/releases)), the panel shows the server's own Ensemble in the window (the fork's Orca app) or offers it in the browser (the official app); see [docs/remote-hosts.md](docs/remote-hosts.md).
 - macOS, Linux or Windows. On Windows, set Orca's terminal shell to **Git Bash**: the plugin rewrites an agent's launch command as a POSIX shell command, which PowerShell and cmd don't read. An agent that runs its own commands in PowerShell or cmd (Codex does) gets `agent-team` from `bin\agent-team.cmd`, beside the shell script Git Bash runs. Agents in WSL workspaces don't get `agent-team`, and the panel doesn't start teams there.
 
 ### Install

@@ -3,6 +3,19 @@ import type { RunEvent } from "./flow";
 import type { CollabMode, PromptLanguage, TeamMode } from "./modes";
 import type { Preset, Team } from "./team";
 
+/**
+ * Set on a panel request when a desktop paired with this Orca server shows the panel in its own window (the fork's Orca,
+ * docs/remote-hosts.md): the workspace of this server that has the focus there.
+ */
+export interface PanelViewer {
+  workspaceId: string | null;
+}
+
+/** What that window should show: the server's worker has none, so the panel asks Orca for it (src/ui/orca.ts). */
+export interface ShownInViewer {
+  show?: { method: "editor.open"; params: { workspaceId: string; path: string } } | { method: "terminal.focus"; params: { terminalId: string } };
+}
+
 export interface RunView {
   id: string;
   mode: CollabMode;
@@ -115,6 +128,8 @@ export interface AppState {
   locale: string;
   /** The machine's name when a headless Orca server hosts this worker: nothing has the focus there, and it has no editors. */
   server?: string | null;
+  /** A paired desktop shows this panel and has the workspace `focused` open, so it works as on that desktop itself. */
+  viewer?: boolean;
   pluginReady: { cli: boolean; problems: string[] };
 }
 

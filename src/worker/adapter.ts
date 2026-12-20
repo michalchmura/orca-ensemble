@@ -14,6 +14,7 @@ import { commandLineTooLong, orcaCliName } from "../shared/paths";
 import { isOwnHost, LOCAL_HOST } from "../shared/hosts";
 import { botListings, type BotListing } from "../shared/bots";
 import { PairedServers, type PairedServer, type ServerWorkspace } from "./servers";
+import type { PanelViewer } from "../shared/views";
 import { callerIs } from "./caller";
 import { clearLaunchAttempt, setLaunchAttempt, takeAppliedOpenCodeProfile, takeHookHandled, takeHookLaunchNote, warmOpenCode } from "./hooks";
 
@@ -24,7 +25,7 @@ export interface OrcaWorker {
   commands: { register(id: string, handler: (args: unknown) => unknown): { dispose(): void } };
   events: { on(event: string, handler: (payload: any) => unknown): { dispose(): void } };
   hooks: { on(hook: string, handler: (event: any, next: (event: any) => unknown) => unknown): { dispose(): void } };
-  panels: { handle(name: string, handler: (input: any, context: { panel?: string; signal?: AbortSignal }) => unknown): { dispose(): void }; post(name: string, data: unknown, options?: { panel?: string }): void };
+  panels: { handle(name: string, handler: (input: any, context: { panel?: { id: string; viewer?: PanelViewer }; signal?: AbortSignal }) => unknown): { dispose(): void }; post(name: string, data: unknown, options?: { panel?: string }): void };
   storage: { get(key: string): Promise<unknown>; set(key: string, value: unknown): Promise<void>; onDidChange?(handler: (change: { key: string }) => void): { dispose(): void } };
   settings: { get(key: string): Promise<unknown> };
   log(message: string): void;

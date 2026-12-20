@@ -9,7 +9,7 @@ import { inLanguage, isChinese, isPromptLanguage, languageFromLocale, PLUGIN_MES
 import { dataDir, otherVersions, socketPath, versionDataDir } from "../shared/paths";
 import type { ShimExec, ShimExecResult, ShimRequest } from "../shared/ipc";
 import type { Caller } from "./caller";
-import type { AppState } from "../shared/views";
+import type { AppState, PanelViewer } from "../shared/views";
 import { OrcaAdapter, type OrcaWorker } from "./adapter";
 import { createApi } from "./api";
 import { CLIENT_BIN, handleClient } from "./client";
@@ -74,10 +74,10 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
   // ----- Panels: one request handler per API method; changes are pushed so panels refresh.
   const api = createApi({ adapter, store, settings, locale: () => locale, problems: () => problems });
   for (const [name, handler] of Object.entries(api)) {
-    orca.panels.handle(`api.${name}`, async (input: { locale?: string } & Record<string, unknown>) => {
+    orca.panels.handle(`api.${name}`, async (input: { locale?: string } & Record<string, unknown>, context) => {
       if (input && typeof input.locale === "string") locale = input.locale;
       // The answer must be plain JSON too (see shared/json.ts).
-      return toJson(await (handler as (input: unknown) => unknown)(input ?? {}));
+      return toJson(await (handler as (input: unknown, viewer?: PanelViewer) => unknown)(input ?? {}, context?.panel?.viewer));
     });
   }
   let pending: ReturnType<typeof setTimeout> | null = null;
