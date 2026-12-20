@@ -142,6 +142,7 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
     },
     locale: () => locale,
     hostOf: (where) => adapter.hostOf(where),
+    isHere: async (where) => (await adapter.placeOf(where, true)).kind === "own",
   };
   orca.hooks.on("agent.launch.before", async (event, next) => next(await onAgentLaunch(hookDeps, event).catch((error) => {
     orca.log(`launch hook: ${String(error)}`);

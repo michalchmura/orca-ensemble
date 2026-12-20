@@ -6,13 +6,14 @@
 // orchestration mail, which Orca delivers when its current turn ends, and which needs a terminal as the sender. The
 // plugin keeps one quiet terminal per workspace for that ("Ensemble"), made when a chat first needs a message.
 import { execFile, execFileSync } from "node:child_process";
-import { closeSync, existsSync, openSync, readSync } from "node:fs";
+import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { CHAT_HANDLE_PREFIX, chatHandleFromPaneKey, chatSessionId, isChatHandle, parseOmpModels, parsePiModels, type Surface } from "../shared/agents";
 import { commandLineTooLong, orcaCliName } from "../shared/paths";
-import { isOwnHost } from "../shared/hosts";
+import { isOwnHost, LOCAL_HOST } from "../shared/hosts";
 import { botListings, type BotListing } from "../shared/bots";
+import { PairedServers, type PairedServer, type ServerWorkspace } from "./servers";
 import { callerIs } from "./caller";
 import { clearLaunchAttempt, setLaunchAttempt, takeAppliedOpenCodeProfile, takeHookHandled, takeHookLaunchNote, warmOpenCode } from "./hooks";
 
@@ -80,6 +81,22 @@ export interface WorkspaceRow {
   branch: string | null;
   hostId: string | null;
 }
+
+/** Whether a path is a folder on this machine. */
+export function isFolderHere(path: string | null | undefined): boolean {
+  if (!path) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Where a workspace is: on the plugin's own machine (`own`), shown to be on another host (`other`, with the paired
+ * server's workspace when one lists it), or not shown to be either (`unknown`; `silent` servers didn't answer).
+ */
+export type WorkspacePlace = { kind: "own" } | { kind: "other"; hostId: string; server: PairedServer | null; workspace: ServerWorkspace | null } | { kind: "unknown"; silent: PairedServer[] };
 
 /** The Orca profile folder Orca was started with: its --user-data-dir, else the platform default. */
 function profileFromParent(): string | null {
@@ -162,6 +179,12 @@ export function cliBeside(execPath: string, os: NodeJS.Platform = platform()): s
     }
   }
   return null;
+}
+
+/** Whether an executable is the Node a headless Orca server bundles (`<release>/runtimes/node-…/bin/node`, beside `orcad`). */
+export function isServerExec(execPath: string): boolean {
+  for (let dir = dirname(execPath), depth = 0; depth < 5; dir = dirname(dir), depth += 1) if (existsSync(join(dir, "orcad")) && existsSync(join(dir, "bin", LINUX_LAUNCHER))) return true;
+  return false;
 }
 
 /** Whether a file named `orca` is some other program: GNOME's screen reader is a Python script at /usr/bin/orca. */
@@ -501,13 +524,8 @@ export class OrcaAdapter {
 
   private hosts: { at: number; read: Promise<{ workspaces: WorkspaceRow[]; projects: { id: string; path: string; hostId?: string | null }[] }> } | null = null;
 
-  /**
-   * The host a workspace is on, when it is not the machine the plugin runs on (`ssh:…`, `runtime:…`); null when it is
-   * local or Orca doesn't say. Found by workspace id (`<projectId>::<path>` from hooks, or `workspace.list`'s id) or
-   * by path, from the workspace's row and its project's. Orca's lists are read at most every 15 s.
-   */
-  async hostOf(where: { workspaceId?: string | null; path?: string | null }): Promise<string | null> {
-    if (!where.workspaceId && !where.path) return null;
+  /** Orca's lists, read at most every 15 s; one that fails reads as empty. */
+  private async hostLists() {
     if (!this.hosts || Date.now() - this.hosts.at > 15_000) {
       const read = Promise.all([
         this.listWorkspaces().catch(() => [] as WorkspaceRow[]),
@@ -515,26 +533,75 @@ export class OrcaAdapter {
       ]).then(([workspaces, projects]) => ({ workspaces: workspaces ?? [], projects }));
       this.hosts = { at: Date.now(), read };
     }
-    const { workspaces, projects } = await this.hosts.read;
+    return this.hosts.read;
+  }
+
+  /**
+   * What Orca's lists say of a workspace, found by id (`<projectId>::<path>` from hooks and the focus, or
+   * `workspace.list`'s id) or by path, from its row and its project's: another host's id (`ssh:…`, `runtime:…`), "local",
+   * or null when they don't have it, as for a workspace on a paired Orca server.
+   */
+  private async listedHost(where: { workspaceId?: string | null; path?: string | null }): Promise<string | null> {
+    if (!where.workspaceId && !where.path) return null;
+    const { workspaces, projects } = await this.hostLists();
     const id = where.workspaceId ?? null;
     const split = id?.indexOf("::") ?? -1;
     const idProject = id && split > 0 ? id.slice(0, split) : null;
     const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
-    const remote = (host: string | null | undefined) => (isOwnHost(host) ? null : host!);
-    const projectHost = (projectId: string | null | undefined) => remote(projects.find((entry) => entry.id === projectId)?.hostId);
-    // The same path can be a local workspace and one on an SSH host (`/home/me/repo` on two Linux machines): by path,
-    // it is another host's only when every match is.
+    const host = (value: string | null | undefined) => (isOwnHost(value) ? LOCAL_HOST : value!);
+    const projectHost = (projectId: string | null | undefined) => host(projects.find((entry) => entry.id === projectId)?.hostId);
+    // The same path can be a local workspace and one on another host (`/home/me/repo` on two Linux machines): by path
+    // alone, it is another host's only when every match is. An id that names another project than the rows at its path
+    // is not one of them.
     const byId = id ? workspaces.filter((entry) => entry.id === id) : [];
-    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path);
-    const ofProject = idProject ? byPath.filter((entry) => entry.projectId === idProject) : [];
-    const rows = byId.length ? byId : ofProject.length ? ofProject : byPath;
+    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path && (!idProject || !entry.projectId || entry.projectId === idProject));
+    const rows = byId.length ? byId : byPath;
     const hosts = rows.length
-      ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject))
-      : idProject && projects.some((entry) => entry.id === idProject)
-      ? [projectHost(idProject)]
-      : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
-    return hosts.length && hosts.every((host) => host) ? hosts[0]! : null;
+      ? rows.map((entry) => (isOwnHost(entry.hostId) ? projectHost(entry.projectId ?? idProject) : entry.hostId!))
+      : idProject
+      ? projects.filter((entry) => entry.id === idProject).map((entry) => host(entry.hostId))
+      : projects.filter((entry) => entry.path === path).map((entry) => host(entry.hostId));
+    if (!hosts.length) return null;
+    return hosts.includes(LOCAL_HOST) ? LOCAL_HOST : hosts[0]!;
   }
+
+  /**
+   * The other host Orca's lists name for a workspace (`ssh:…`, `runtime:…`); null when it is local or they don't have it.
+   * For the launch hook, which has no time to ask more and writes nothing; `placeOf` is for everything that writes.
+   */
+  async hostOf(where: { workspaceId?: string | null; path?: string | null }): Promise<string | null> {
+    const host = await this.listedHost(where);
+    return host === LOCAL_HOST ? null : host;
+  }
+
+  /** The Orca servers paired with this Orca. */
+  readonly servers = new PairedServers((args, timeoutMs) => this.runCli(args, timeoutMs));
+
+  /**
+   * Where a workspace is. It is the plugin's own only when its folder is on this disk and Orca lists it as local, or
+   * Orca's lists don't have it (they can be behind) and no paired server does either. `quick` (the prompt hook, which has
+   * two seconds) doesn't ask the servers.
+   */
+  async placeOf(where: { workspaceId?: string | null; path?: string | null }, quick = false): Promise<WorkspacePlace> {
+    const id = where.workspaceId ?? null;
+    const path = where.path ?? (id?.includes("::") ? id.slice(id.indexOf("::") + 2) : null);
+    const listed = await this.listedHost({ workspaceId: id, path });
+    const here = isFolderHere(path);
+    if (listed === LOCAL_HOST && here) return { kind: "own" };
+    const elsewhere = listed && listed !== LOCAL_HOST ? listed : null;
+    if (quick) return elsewhere ? { kind: "other", hostId: elsewhere, server: null, workspace: null } : here ? { kind: "own" } : { kind: "unknown", silent: [] };
+    if (elsewhere && !elsewhere.startsWith("runtime:")) return { kind: "other", hostId: elsewhere, server: null, workspace: null };
+    const { found, silent } = await this.servers.find({ workspaceId: id, path });
+    if (elsewhere) {
+      const server = (await this.servers.list()).find((entry) => `runtime:${entry.id}` === elsewhere) ?? null;
+      return { kind: "other", hostId: elsewhere, server, workspace: found && found.server.id === server?.id ? found : null };
+    }
+    if (found) return { kind: "other", hostId: `runtime:${found.server.id}`, server: found.server, workspace: found };
+    return here && !silent.length ? { kind: "own" } : { kind: "unknown", silent };
+  }
+
+  /** Whether this worker is hosted by a headless Orca server, which has no window: no focused workspace, no editors. */
+  readonly onServer: boolean = isServerExec(process.execPath);
 
   private bots: { at: number; read: Promise<BotListing[]> } | null = null;
 

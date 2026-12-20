@@ -2,12 +2,15 @@
 // them clearly instead of failing on the file system (ENOTSUP under macOS's /home autofs), and leaves their launches
 // alone. A plugin hosted by the remote Orca server itself (stablyai/orca#54680) sees that server's workspaces as
 // `local`, and works there as on a desktop.
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { OrcaAdapter, type OrcaWorker, type WorkspaceRow } from "../src/worker/adapter";
 import { createApi } from "../src/worker/api";
+import { PairedServers, ServerPanels } from "../src/worker/servers";
+import { saveTeamFile } from "../src/worker/teams";
+import { atProject } from "../src/ui/panel/server-place";
 import { onAgentLaunch, onAgentPrompt, type HookDeps } from "../src/worker/hooks";
 import { Store } from "../src/worker/store";
 import { hostLabel, isOwnHost, OtherHostError } from "../src/shared/hosts";
@@ -51,8 +54,21 @@ function workerWith(workspaces: WorkspaceRow[], projects: { id: string; name: st
 const row = (path: string, hostId: string | null, projectId = "p1"): WorkspaceRow => ({ id: `${projectId}::${path}`, kind: "worktree", name: "repo", projectId, path, branch: "main", hostId });
 const project = (path: string, hostId: string, id = "p1") => ({ id, name: "repo", kind: "git" as const, hostId, path });
 
-function apiFor(worker: OrcaWorker) {
-  return createApi({ adapter: new OrcaAdapter(worker), store: new Store(join(root, ".data")), settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
+type Cli = (args: string[]) => unknown;
+/** An Orca CLI with no paired servers. */
+const unpaired: Cli = (args) => {
+  if (args[0] === "environment") return { environments: [] };
+  throw new Error("not expected");
+};
+
+function adapterFor(worker: OrcaWorker, cli: Cli = unpaired): OrcaAdapter {
+  const adapter = new OrcaAdapter(worker);
+  adapter.runCli = (async (args: string[]) => cli(args)) as typeof adapter.runCli;
+  return adapter;
+}
+
+function apiFor(worker: OrcaWorker, cli: Cli = unpaired, store = new Store(join(root, ".data"))) {
+  return createApi({ adapter: adapterFor(worker, cli), store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
 }
 
 describe("host ids", () => {
@@ -95,6 +111,7 @@ describe("a workspace on an SSH host, seen from the desktop's plugin", () => {
 
   it("is told apart from a local workspace at the same path (two Linux machines)", async () => {
     const path = join(root, "repo");
+    mkdirSync(path);
     const worker = workerWith([row(path, "local", "p0"), row(path, "ssh:box", "p1")], [project(path, "local", "p0"), project(path, "ssh:box", "p1")]);
     const adapter = new OrcaAdapter(worker);
     expect(await adapter.hostOf({ path })).toBeNull();
@@ -126,16 +143,166 @@ describe("a workspace on the plugin's own host", () => {
   // folders, which it also calls `local`.
   it.each([["local"], [null]] as const)("works as before (host %s)", async (hostId) => {
     const path = join(root, "repo");
+    mkdirSync(path);
     const api = apiFor(workerWith([row(path, hostId)], [project(path, hostId ?? "local")]));
     const made = await api.createTeam({ root: path, name: "web" });
     expect(made.file).toBe(".agents/teams/web.team.json");
     expect(JSON.parse(readFileSync(join(path, made.file), "utf8")).name).toBe("web");
   });
 
-  it("works when Orca lists neither the workspace nor its project, as before", async () => {
+  it("works when Orca's lists briefly don't have the workspace: its folder is here and no server has it", async () => {
     const path = join(root, "repo");
+    mkdirSync(path);
     const made = await apiFor(workerWith([], [])).createTeam({ root: path, name: "web" });
     expect(existsSync(join(path, made.file))).toBe(true);
+  });
+});
+
+// The official Orca 1.4.315 on a Mac with a paired server, as its sources answer: `workspace.readContext` describes the
+// server's workspace from the server rows the desktop holds (its id and path on the server, no host), `workspace.list`
+// and `project.list` read the desktop's own catalog only, and `worktree ps` names no omitted host. The CLI answers are
+// those of two paired servers on one Linux box.
+describe("a workspace on a paired Orca server, seen from the Mac's plugin", () => {
+  const env = { id: "bcfcda69-b275-4dec-936b-81c5d140f7ca", name: "spark" };
+  let serverPath: string;
+  let serverId: string;
+  let localPath: string;
+  beforeEach(() => {
+    serverPath = join(root, "home", "nq-agent-mch", "repo");
+    serverId = `f6cb3105-821b-452f-95e2-cc42f11ffe4c::${serverPath}`;
+    localPath = join(root, "mac-repo");
+    mkdirSync(localPath);
+  });
+  const botRow = { worktreeId: "folder:38eed05d-22ab-4971-ac53-9e27cac34a99", workspaceKind: "folder-workspace", hostId: "local", path: "/home/nq-agent-mch/.orca/bots/dev", displayName: "Dev", bot: "Dev", botHome: true };
+  const cli = (calls: string[][] = [], down = false): Cli => (args) => {
+    calls.push(args);
+    if (args[0] === "environment") return { environments: [env] };
+    if (args[0] === "worktree" && args.includes(env.id)) {
+      if (down) throw new Error("timed out");
+      return { worktrees: [{ worktreeId: serverId, workspaceKind: "git", hostId: "local", path: serverPath, displayName: "repo", identity: { key: "wt2:local:9d55", executionHostId: "local", instanceId: "9d55" } }, botRow], hostScope: { hostIds: ["local"], omittedHostIds: [] } };
+    }
+    if (args[0] === "bot") return { bots: [] };
+    throw new Error(`unexpected: ${args.join(" ")}`);
+  };
+  const mac = (focused?: string) => workerWith([row(localPath, "local", "mac")], [project(localPath, "local", "mac")], focused);
+
+  it("is in neither list, and every write path refuses it without making a folder", async () => {
+    const store = new Store(join(root, ".data"));
+    await store.load();
+    const api = apiFor(mac(serverId), cli(), store);
+    const team = { kind: "inline" as const, team: blankTeam("x") };
+    const refused = /the paired Orca server spark.*orca plugin open michalchmura\.ensemble/s;
+    await expect(api.createTeam({ root: serverPath, name: "web" })).rejects.toThrow(refused);
+    await expect(api.saveTeam({ root: serverPath, team: blankTeam("web") })).rejects.toThrow(refused);
+    await expect(api.planTeam({ root: serverPath, goal: "", name: "web" })).rejects.toThrow(refused);
+    await expect(api.start({ workspacePath: serverPath, team, request: "go" })).rejects.toThrow(refused);
+    await expect(api.start({ projectPath: serverPath, newWorkspace: { name: "w" }, team, request: "go" })).rejects.toThrow(refused);
+    await expect(api.adopt({ terminalId: "t1", workspaceId: serverId, path: serverPath, team })).rejects.toThrow(refused);
+    // A run whose lead an earlier version recorded there: its report link is not written either.
+    await store.setLead({ terminalId: "t2", workspaceId: serverId, path: serverPath, projectId: null, projectName: "repo", source: { kind: "inline" }, team: blankTeam("x"), language: "en", mode: null, locked: null, roles: [], brief: null, agentSessionId: null, createdAt: "", endedAt: null });
+    vi.spyOn(store, "get").mockReturnValue({ id: "r1", leadAgentId: "t2" } as never);
+    expect(await api.openReport({ runId: "r1" })).toMatchObject({ ok: false, error: expect.stringMatching(refused) });
+    expect(existsSync(join(root, "home"))).toBe(false);
+    expect(store.lead("t1")).toBeUndefined();
+  });
+
+  it("is named in the panel's state with its server, and so is a bot's chat there", async () => {
+    const focused = (await apiFor(mac(serverId), cli()).state()).focused;
+    expect(focused).toMatchObject({ path: serverPath, hostId: `runtime:${env.id}`, place: "workspace", bot: null, server: { ...env, worktreeId: serverId, command: "orca plugin open michalchmura.ensemble" } });
+    const bot = (await apiFor(mac(botRow.worktreeId), cli()).state()).focused;
+    expect(bot).toMatchObject({ hostId: `runtime:${env.id}`, place: "bot", bot: { name: "Dev", on: "spark" }, server: { worktreeId: botRow.worktreeId } });
+  });
+
+  it("is told from a folder at the same path on the Mac by its id", async () => {
+    mkdirSync(serverPath, { recursive: true });
+    const worker = workerWith([row(serverPath, "local", "mac")], [project(serverPath, "local", "mac")], serverId);
+    const adapter = adapterFor(worker, cli());
+    expect((await adapter.placeOf({ workspaceId: serverId, path: serverPath })).kind).toBe("other");
+    expect(await adapter.placeOf({ workspaceId: `mac::${serverPath}` })).toEqual({ kind: "own" });
+    await expect(apiFor(worker, cli()).adopt({ terminalId: "t1", workspaceId: serverId, path: serverPath, team: { kind: "inline", team: blankTeam("x") } })).rejects.toThrow(OtherHostError);
+  });
+
+  it("is not written to while the server doesn't answer, whether or not the path exists here", async () => {
+    const api = apiFor(mac(serverId), cli([], true));
+    await expect(api.createTeam({ root: serverPath, name: "web" })).rejects.toThrow(/wrote nothing.*spark didn't answer/s);
+    expect((await api.state()).focused).toMatchObject({ place: "unknown", hostId: null, silent: ["spark"] });
+    mkdirSync(serverPath, { recursive: true });
+    await expect(apiFor(mac(), cli([], true)).createTeam({ root: serverPath, name: "web" })).rejects.toThrow(/wrote nothing/);
+    expect(readdirSync(serverPath)).toEqual([]);
+  });
+
+  it("doesn't get in the way of the Mac's own workspaces: listed ones never ask the server, unlisted ones still work", async () => {
+    const calls: string[][] = [];
+    expect((await apiFor(mac(), cli(calls, true)).createTeam({ root: localPath, name: "web" })).file).toBe(".agents/teams/web.team.json");
+    expect(calls).toEqual([]);
+    const fresh = join(root, "fresh");
+    mkdirSync(fresh);
+    expect((await apiFor(mac(), cli()).createTeam({ root: fresh, name: "web" })).file).toBe(".agents/teams/web.team.json");
+  });
+
+  it("can't be made by the writer itself, nor can a file outside the teams folder", async () => {
+    await expect(saveTeamFile(serverPath, blankTeam("web"))).rejects.toThrow(/wrote nothing/);
+    expect(existsSync(join(root, "home"))).toBe(false);
+    for (const file of ["../x.team.json", ".agents/teams/../../x.team.json", "x.team.json", ".agents/teams/x.json"]) await expect(saveTeamFile(localPath, blankTeam("web"), file)).rejects.toThrow(/Not a team file/);
+  });
+
+  it("the prompt hook's quick check asks no server and takes only a folder that is here", async () => {
+    const calls: string[][] = [];
+    const adapter = adapterFor(mac(), cli(calls));
+    expect((await adapter.placeOf({ workspaceId: serverId }, true)).kind).toBe("unknown");
+    expect((await adapter.placeOf({ path: localPath }, true)).kind).toBe("own");
+    expect(calls).toEqual([]);
+  });
+});
+
+describe("Ensemble's panel on a paired server", () => {
+  const environment = "env-1";
+  function panels(answer: Cli) {
+    const calls: string[] = [];
+    const run = (async (args: string[]) => {
+      calls.push(args.join(" "));
+      return args[0] === "environment" ? { environments: [{ id: environment, name: "my box" }] } : answer(args);
+    }) as never;
+    return { calls, open: (worktreeId = "p::/home/me/repo") => new ServerPanels(run, new PairedServers(run)).open({ environment, worktreeId }), both: new ServerPanels(run, new PairedServers(run)) };
+  }
+  const working: Cli = (args) => {
+    if (args[1] === "list") return { plugins: [{ pluginKey: "michalchmura.ensemble" }] };
+    if (args[1] === "open") return { kind: "link", url: "http://127.0.0.1:1/open?t=x" };
+    if (args[1] === "create") return { terminal: { handle: "term_1" } };
+    return {};
+  };
+
+  it("shows the link in a terminal of that workspace on the server, and closes the one it opened before", async () => {
+    const { calls, both } = panels(working);
+    expect(await both.open({ environment, worktreeId: "p::/home/me/repo" })).toEqual({ ok: true, shown: "link", server: "my box", command: "orca plugin open michalchmura.ensemble" });
+    expect(calls.at(-1)).toBe("terminal create --environment env-1 --worktree id:p::/home/me/repo --title [MC] Ensemble --command orca plugin open michalchmura.ensemble --focus");
+    await both.open({ environment, worktreeId: "folder:f1" });
+    expect(calls).toContain("terminal close --terminal term_1 --environment env-1");
+    expect(calls.at(-1)).toContain("--worktree folder:f1 ");
+  });
+
+  it("says what is missing on the server, with the command that helps", async () => {
+    const broken = (step: string, message: string): Cli => (args) => {
+      if (args[1] === step) throw new Error(message);
+      return working(args);
+    };
+    expect(await panels(broken("list", "Plugin service is not available on this runtime")).open()).toMatchObject({ ok: false, reason: "no-plugins" });
+    expect(await panels(broken("list", "timed out")).open()).toMatchObject({ ok: false, reason: "unreachable", detail: "timed out" });
+    expect(await panels((args) => (args[1] === "list" ? { plugins: [] } : working(args))).open()).toMatchObject({ ok: false, reason: "not-installed", command: "orca plugin install michalchmura/orca-ensemble --environment 'my box'" });
+    const noLink = panels(broken("open", "only the Orca desktop app can do this"));
+    expect(await noLink.open()).toMatchObject({ ok: false, reason: "no-link" });
+    expect(noLink.calls.some((call) => call.startsWith("terminal"))).toBe(false);
+    expect(await panels(broken("create", "no such worktree")).open()).toMatchObject({ ok: false, reason: "no-terminal" });
+  });
+
+  it("works on a picked project there, as nothing has the focus on a server", () => {
+    const projects = [{ id: "p1", name: "app", path: "/home/me/app", kind: "git", hostId: "local", teams: [] }, { id: "p2", name: "api", path: "/home/me/api", kind: "git", hostId: "local", teams: [] }];
+    const state = { server: "box", focused: null, projects } as never;
+    expect(atProject(state, null).focused).toBeNull();
+    expect(atProject(state, "/home/me/api").focused).toMatchObject({ path: "/home/me/api", projectPath: "/home/me/api", projectKind: "git", place: "workspace", hostId: null });
+    expect(atProject({ ...(state as object), projects: [projects[0]] } as never, null).focused?.path).toBe("/home/me/app");
+    const desktop = { server: null, focused: null, projects } as never;
+    expect(atProject(desktop, "/home/me/api")).toBe(desktop);
   });
 });
 
@@ -172,6 +339,13 @@ describe("the launch hooks for a workspace on another host", () => {
     const failing = { ...deps(null), hostOf: async () => { throw new Error("no Orca"); } };
     const event = await onAgentLaunch(failing, { agent: "claude", workspaceId: "p1::/Users/me/repo", terminalId: "t1", command: "claude", env: {} });
     expect(event.env.AGENT_TEAM_SOCKET).toBe("/tmp/orca-ensemble.sock");
+  });
+
+  it("don't make an agent a lead where nothing shows the workspace to be here", async () => {
+    const place = { workspaceId: "p1::/home/me/repo", path: "/home/me/repo" };
+    const event = { agent: "claude", terminalId: "t1", prompt: "@team\nbuild it", inputKind: "prompt" };
+    expect(await onAgentPrompt({ ...deps(null), isHere: async () => false }, event, async () => place)).toBeNull();
+    expect(store.lead("t1")).toBeUndefined();
   });
 
   it("don't make a remote agent that opens with @team a lead", async () => {

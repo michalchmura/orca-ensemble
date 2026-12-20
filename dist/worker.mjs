@@ -171,7 +171,7 @@ var ENV = {
 
 // src/worker/adapter.ts
 import { execFile as execFile2, execFileSync } from "node:child_process";
-import { closeSync, existsSync as existsSync3, openSync, readSync } from "node:fs";
+import { closeSync, existsSync as existsSync3, openSync, readSync, statSync } from "node:fs";
 import { homedir as homedir2, platform } from "node:os";
 import { delimiter, dirname, join as join3, posix as posix3, win32 as win323 } from "node:path";
 
@@ -308,14 +308,24 @@ function hostLabel(hostId) {
   if (kind === "runtime") return name2 ? `the remote Orca server ${name2}` : "a remote Orca server";
   return `the host ${hostId}`;
 }
-function otherHostMessage(hostId) {
-  return `Ensemble runs teams only in workspaces on the machine it runs on, and this workspace is on ${hostLabel(hostId)}. From here the plugin can't write its team files or reach its agents there. Open a local workspace, or run Ensemble on that host itself (an Orca server that hosts plugins).`;
+var shellQuote = (value) => /^[\w@%+=:,./-]+$/.test(value) ? value : `'${value.replace(/'/g, "'\\''")}'`;
+function otherHostMessage(hostId, server) {
+  const where = server ? `the paired Orca server ${server}` : hostLabel(hostId);
+  const next = hostId.startsWith("runtime:") ? `Use the Ensemble on that server instead: run \`orca plugin open michalchmura.ensemble\` in a terminal of this workspace and Cmd/Ctrl-click the link it prints.` : "Open a local workspace, or run Ensemble on that host itself (an Orca server that hosts plugins).";
+  return `Ensemble runs teams only in workspaces on the machine it runs on, and this workspace is on ${where}. From here the plugin can't write its team files or reach its agents there. ${next}`;
 }
 var OtherHostError = class extends Error {
-  constructor(hostId) {
-    super(otherHostMessage(hostId));
+  constructor(hostId, server) {
+    super(otherHostMessage(hostId, server));
     this.hostId = hostId;
     this.name = "OtherHostError";
+  }
+};
+var UnknownHostError = class extends Error {
+  constructor(path, silent = []) {
+    const why = silent.length ? `Orca doesn't list it as a workspace of this computer, and ${silent.map((name2) => `the paired Orca server ${name2}`).join(" and ")} didn't answer, so it may be there. Try again when the server is reachable.` : "that folder is not on this computer. It may be on another computer Orca is paired with, or it was moved or deleted.";
+    super(`Ensemble can't tell that ${path || "this workspace"} is on the machine it runs on, so it wrote nothing: ${why}`);
+    this.name = "UnknownHostError";
   }
 };
 
@@ -350,6 +360,95 @@ function botListings(result) {
   }
   return out;
 }
+
+// src/worker/servers.ts
+var LIST_MS = 6e4;
+var ROWS_MS = 15e3;
+var ASK_MS = 8e3;
+var PairedServers = class {
+  constructor(run) {
+    this.run = run;
+  }
+  servers = null;
+  rows = /* @__PURE__ */ new Map();
+  /** The paired servers; none when the CLI can't tell. */
+  list() {
+    if (!this.servers || Date.now() - this.servers.at > LIST_MS) {
+      const read = this.run(["environment", "list"], ASK_MS).then((result) => (result.environments ?? []).flatMap((entry) => typeof entry.id === "string" ? [{ id: entry.id, name: typeof entry.name === "string" && entry.name ? entry.name : entry.id }] : [])).catch(() => []);
+      this.servers = { at: Date.now(), read };
+    }
+    return this.servers.read;
+  }
+  /** A server's workspaces, read at most every 15 s; null when it doesn't answer. */
+  workspaces(server) {
+    const known = this.rows.get(server.id);
+    if (known && Date.now() - known.at < ROWS_MS) return known.rows;
+    const rows = this.run(["worktree", "ps", "--environment", server.id, "--limit", "10000"], ASK_MS).then((result) => result.worktrees ?? [], () => null);
+    this.rows.set(server.id, { at: Date.now(), rows });
+    return rows;
+  }
+  /**
+   * The paired server that has a workspace, by the workspace's id there, or by path when no id is known; `silent` are the
+   * servers that did not answer, which may have it too.
+   */
+  async find(where) {
+    const servers = await this.list();
+    const answers = await Promise.all(servers.map(async (server) => ({ server, rows: await this.workspaces(server) })));
+    const silent = answers.filter((answer) => !answer.rows).map((answer) => answer.server);
+    for (const { server, rows } of answers) {
+      const row = rows?.find((entry) => where.workspaceId ? entry.worktreeId === where.workspaceId : !!where.path && entry.path === where.path);
+      if (row?.worktreeId) return { found: { server, worktreeId: row.worktreeId, path: row.path ?? "", bot: row.botHome ? row.bot ?? row.displayName ?? null : null }, silent };
+    }
+    return { found: null, silent };
+  }
+};
+var PLUGIN = "michalchmura.ensemble";
+var openCommand = (key2 = PLUGIN) => `orca plugin open ${key2}`;
+var ServerPanels = class {
+  constructor(run, servers) {
+    this.run = run;
+    this.servers = servers;
+  }
+  terminals = /* @__PURE__ */ new Map();
+  /**
+   * Shows the link to the server's own Ensemble panel in a terminal of the workspace `worktreeId` there. The link is to
+   * the server's loopback address: Orca's window forwards that port when the link is clicked in a terminal of that
+   * server, and neither the CLI nor the plugin API can, so the plugin can't open the browser itself.
+   */
+  async open(input) {
+    const server = (await this.servers.list()).find((entry) => entry.id === input.environment);
+    if (!server) return { ok: false, reason: "gone", server: input.environment, command: null, detail: "" };
+    const at = ["--environment", server.id];
+    const fail3 = (reason, error2, command2 = null) => ({ ok: false, reason, server: server.name, command: command2, detail: error2 instanceof Error ? error2.message : String(error2 ?? "") });
+    let key2;
+    try {
+      const { plugins } = await this.run(["plugin", "list", ...at], 2e4);
+      const keys = (plugins ?? []).map((entry) => entry.pluginKey ?? "").filter((entry) => entry.endsWith(".ensemble"));
+      if (!keys.length) return fail3("not-installed", "", `orca plugin install michalchmura/orca-ensemble --environment ${shellQuote(server.name)}`);
+      key2 = keys.includes(PLUGIN) ? PLUGIN : keys[0];
+    } catch (error2) {
+      return fail3(/plugin service is not available/i.test(error2.message) ? "no-plugins" : "unreachable", error2);
+    }
+    const command = openCommand(key2);
+    try {
+      const reply = await this.run(["plugin", "open", key2, ...at], 3e4);
+      if (reply.kind !== "link") return { ok: true, shown: "there", server: server.name, command };
+    } catch (error2) {
+      return fail3("no-link", error2, command);
+    }
+    const earlier = this.terminals.get(server.id);
+    if (earlier) await this.run(["terminal", "close", "--terminal", earlier, ...at], 15e3).catch(() => void 0);
+    this.terminals.delete(server.id);
+    try {
+      const selector = input.worktreeId.startsWith("folder:") ? input.worktreeId : `id:${input.worktreeId}`;
+      const made = await this.run(["terminal", "create", ...at, "--worktree", selector, "--title", "[MC] Ensemble", "--command", command, "--focus"], 3e4);
+      this.terminals.set(server.id, made.terminal.handle);
+      return { ok: true, shown: "link", server: server.name, command };
+    } catch (error2) {
+      return fail3("no-terminal", error2, command);
+    }
+  }
+};
 
 // src/worker/caller.ts
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -3048,9 +3147,9 @@ var asciiTabOrNewline = /[\t\n\r]/g;
 function stripTabAndNewline(value) {
   return value.replace(asciiTabOrNewline, "");
 }
-function urlHostnameOk(url, hostname) {
-  hostname.lastIndex = 0;
-  return hostname.test(url.hostname);
+function urlHostnameOk(url, hostname2) {
+  hostname2.lastIndex = 0;
+  return hostname2.test(url.hostname);
 }
 function urlProtocolOk(url, protocol) {
   protocol.lastIndex = 0;
@@ -8708,6 +8807,10 @@ async function teamFiles(root) {
   }
   return files;
 }
+async function makeInside(root, folder) {
+  if (!isFolderHere(root)) throw new UnknownHostError(root);
+  await mkdir(join2(root, folder), { recursive: true });
+}
 async function ensureIgnored(root) {
   const ignore = join2(root, ".agents", ".gitignore");
   if (!existsSync(ignore)) await writeFile(ignore, "# Ensemble plugin: run report links are local; team files are shared.\nruns/\n").catch(() => void 0);
@@ -8715,7 +8818,8 @@ async function ensureIgnored(root) {
 async function saveTeamFile(root, team, file) {
   const checked = checkTeam(team);
   if (!checked.ok) throw new Error(checked.errors.join("\n"));
-  await mkdir(join2(root, TEAMS_DIR), { recursive: true });
+  if (file !== void 0 && (!file.startsWith(`${TEAMS_DIR}/`) || !file.endsWith(TEAM_SUFFIX) || file.split(/[\\/]/).includes(".."))) throw new Error(`Not a team file: ${file}`);
+  await makeInside(root, TEAMS_DIR);
   await ensureIgnored(root);
   let relative = file;
   if (!relative) {
@@ -8801,7 +8905,7 @@ function shellTokens(command) {
   end(command.length);
   return words;
 }
-function shellQuote(word) {
+function shellQuote2(word) {
   return `'${word.replace(/'/g, `'\\''`)}'`;
 }
 var LAUNCH_MARKER = /^\[ensemble:(L[0-9A-F]{8})\]\n?/;
@@ -9191,7 +9295,7 @@ ${PLUGIN_MESSAGE_PREFIX} ${made.note}` : "");
     deps.store.takeLaunch(marker[1]);
     markHookHandled(marker[1]);
   }
-  return { ...event, env, command: next.map((token, index) => token.source ?? (index === 0 && /^[A-Za-z0-9._/-]+$/.test(token.value) ? token.value : shellQuote(token.value))).join(" ") };
+  return { ...event, env, command: next.map((token, index) => token.source ?? (index === 0 && /^[A-Za-z0-9._/-]+$/.test(token.value) ? token.value : shellQuote2(token.value))).join(" ") };
 }
 async function onAgentPrompt(deps, event, lookup) {
   const marker = event.inputKind === "launch" ? event.prompt.match(/^\[ensemble:(L[0-9A-F]{8})\]$/) : null;
@@ -9212,6 +9316,7 @@ async function onAgentPrompt(deps, event, lookup) {
   const place = await lookup(event.terminalId);
   if (!place || (deps.platform ?? process.platform) === "win32" && isWslPath(place.path)) return null;
   if (await otherHost(deps, place)) return null;
+  if (deps.isHere && !await deps.isHere(place).catch(() => false)) return null;
   const made = await nativeLead(deps, { terminalId: event.terminalId, workspaceId: place.workspaceId, path: place.path, agent: event.agent ?? "claude", directive });
   if (!made) return null;
   await deps.store.setLead(made.session);
@@ -9239,6 +9344,14 @@ function launchRefusal(message, code) {
   if (/does not support (?:--)?effort/i.test(message)) return "effort";
   if (/\b(?:unknown|unsupported|invalid|unavailable) effort\b|effort\b[^.\n]*\b(?:not found|not available|not supported|unavailable)/i.test(message)) return "effort";
   return null;
+}
+function isFolderHere(path) {
+  if (!path) return false;
+  try {
+    return statSync(path).isDirectory();
+  } catch {
+    return false;
+  }
 }
 function profileFromParent() {
   if (platform() === "win32") return null;
@@ -9292,6 +9405,10 @@ function cliBeside(execPath, os = platform()) {
     }
   }
   return null;
+}
+function isServerExec(execPath) {
+  for (let dir = dirname(execPath), depth = 0; depth < 5; dir = dirname(dir), depth += 1) if (existsSync3(join3(dir, "orcad")) && existsSync3(join3(dir, "bin", LINUX_LAUNCHER))) return true;
+  return false;
 }
 function notOrcaCli(path) {
   try {
@@ -9563,34 +9680,72 @@ var OrcaAdapter = class _OrcaAdapter {
     return result.workspaces;
   }
   hosts = null;
-  /**
-   * The host a workspace is on, when it is not the machine the plugin runs on (`ssh:…`, `runtime:…`); null when it is
-   * local or Orca doesn't say. Found by workspace id (`<projectId>::<path>` from hooks, or `workspace.list`'s id) or
-   * by path, from the workspace's row and its project's. Orca's lists are read at most every 15 s.
-   */
-  async hostOf(where) {
-    if (!where.workspaceId && !where.path) return null;
+  /** Orca's lists, read at most every 15 s; one that fails reads as empty. */
+  async hostLists() {
     if (!this.hosts || Date.now() - this.hosts.at > 15e3) {
       const read = Promise.all([
         this.listWorkspaces().catch(() => []),
         this.orca.host.call("project.list", {}).then((result) => result.projects ?? []).catch(() => [])
-      ]).then(([workspaces2, projects2]) => ({ workspaces: workspaces2 ?? [], projects: projects2 }));
+      ]).then(([workspaces, projects]) => ({ workspaces: workspaces ?? [], projects }));
       this.hosts = { at: Date.now(), read };
     }
-    const { workspaces, projects } = await this.hosts.read;
+    return this.hosts.read;
+  }
+  /**
+   * What Orca's lists say of a workspace, found by id (`<projectId>::<path>` from hooks and the focus, or
+   * `workspace.list`'s id) or by path, from its row and its project's: another host's id (`ssh:…`, `runtime:…`), "local",
+   * or null when they don't have it, as for a workspace on a paired Orca server.
+   */
+  async listedHost(where) {
+    if (!where.workspaceId && !where.path) return null;
+    const { workspaces, projects } = await this.hostLists();
     const id = where.workspaceId ?? null;
     const split = id?.indexOf("::") ?? -1;
     const idProject = id && split > 0 ? id.slice(0, split) : null;
     const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
-    const remote = (host) => isOwnHost(host) ? null : host;
-    const projectHost = (projectId) => remote(projects.find((entry) => entry.id === projectId)?.hostId);
+    const host = (value) => isOwnHost(value) ? LOCAL_HOST : value;
+    const projectHost = (projectId) => host(projects.find((entry) => entry.id === projectId)?.hostId);
     const byId = id ? workspaces.filter((entry) => entry.id === id) : [];
-    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path);
-    const ofProject = idProject ? byPath.filter((entry) => entry.projectId === idProject) : [];
-    const rows = byId.length ? byId : ofProject.length ? ofProject : byPath;
-    const hosts = rows.length ? rows.map((entry) => remote(entry.hostId) ?? projectHost(entry.projectId ?? idProject)) : idProject && projects.some((entry) => entry.id === idProject) ? [projectHost(idProject)] : projects.filter((entry) => entry.path === path).map((entry) => remote(entry.hostId));
-    return hosts.length && hosts.every((host) => host) ? hosts[0] : null;
+    const byPath = byId.length || !path ? [] : workspaces.filter((entry) => entry.path === path && (!idProject || !entry.projectId || entry.projectId === idProject));
+    const rows = byId.length ? byId : byPath;
+    const hosts = rows.length ? rows.map((entry) => isOwnHost(entry.hostId) ? projectHost(entry.projectId ?? idProject) : entry.hostId) : idProject ? projects.filter((entry) => entry.id === idProject).map((entry) => host(entry.hostId)) : projects.filter((entry) => entry.path === path).map((entry) => host(entry.hostId));
+    if (!hosts.length) return null;
+    return hosts.includes(LOCAL_HOST) ? LOCAL_HOST : hosts[0];
   }
+  /**
+   * The other host Orca's lists name for a workspace (`ssh:…`, `runtime:…`); null when it is local or they don't have it.
+   * For the launch hook, which has no time to ask more and writes nothing; `placeOf` is for everything that writes.
+   */
+  async hostOf(where) {
+    const host = await this.listedHost(where);
+    return host === LOCAL_HOST ? null : host;
+  }
+  /** The Orca servers paired with this Orca. */
+  servers = new PairedServers((args, timeoutMs) => this.runCli(args, timeoutMs));
+  /**
+   * Where a workspace is. It is the plugin's own only when its folder is on this disk and Orca lists it as local, or
+   * Orca's lists don't have it (they can be behind) and no paired server does either. `quick` (the prompt hook, which has
+   * two seconds) doesn't ask the servers.
+   */
+  async placeOf(where, quick = false) {
+    const id = where.workspaceId ?? null;
+    const path = where.path ?? (id?.includes("::") ? id.slice(id.indexOf("::") + 2) : null);
+    const listed = await this.listedHost({ workspaceId: id, path });
+    const here = isFolderHere(path);
+    if (listed === LOCAL_HOST && here) return { kind: "own" };
+    const elsewhere = listed && listed !== LOCAL_HOST ? listed : null;
+    if (quick) return elsewhere ? { kind: "other", hostId: elsewhere, server: null, workspace: null } : here ? { kind: "own" } : { kind: "unknown", silent: [] };
+    if (elsewhere && !elsewhere.startsWith("runtime:")) return { kind: "other", hostId: elsewhere, server: null, workspace: null };
+    const { found, silent } = await this.servers.find({ workspaceId: id, path });
+    if (elsewhere) {
+      const server = (await this.servers.list()).find((entry) => `runtime:${entry.id}` === elsewhere) ?? null;
+      return { kind: "other", hostId: elsewhere, server, workspace: found && found.server.id === server?.id ? found : null };
+    }
+    if (found) return { kind: "other", hostId: `runtime:${found.server.id}`, server: found.server, workspace: found };
+    return here && !silent.length ? { kind: "own" } : { kind: "unknown", silent };
+  }
+  /** Whether this worker is hosted by a headless Orca server, which has no window: no focused workspace, no editors. */
+  onServer = isServerExec(process.execPath);
   bots = null;
   /** The bot `orca bot list` lists under this name (a bot chat's context names its bot), at most every 60 s; null when none does or the CLI can't tell. */
   async botNamed(name2) {
@@ -10010,7 +10165,8 @@ ${model ?? ""}`;
 
 // src/worker/api.ts
 import { existsSync as existsSync4 } from "node:fs";
-import { mkdir as mkdir2, writeFile as writeFile3 } from "node:fs/promises";
+import { writeFile as writeFile3 } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join as join7 } from "node:path";
 
 // src/shared/planner.ts
@@ -13167,9 +13323,8 @@ async function leadView(deps, lead) {
 }
 async function runReportFile(lead, runId) {
   const relative = `.agents/runs/${runId}.team-run.json`;
-  await mkdir2(join7(lead.path, ".agents", "runs"), { recursive: true });
-  const ignore = join7(lead.path, ".agents", ".gitignore");
-  if (!existsSync4(ignore)) await writeFile3(ignore, "# Ensemble plugin: run report links are local; team files are shared.\nruns/\n").catch(() => void 0);
+  await makeInside(lead.path, ".agents/runs");
+  await ensureIgnored(lead.path);
   await writeFile3(join7(lead.path, relative), JSON.stringify({ agentTeamRun: runId, note: "Opens the Ensemble run report. The run itself is kept by the plugin." }, null, 2) + "\n");
   return relative;
 }
@@ -13227,11 +13382,12 @@ function createApi(deps) {
     const focusedPath = focusedRow?.path ?? (focusedId?.includes("::") ? focusedId.slice(focusedId.indexOf("::") + 2) : null);
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
-    const focusedHost = context ? await adapter.hostOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
+    const where = context ? await adapter.placeOf({ workspaceId: focusedId, path: focusedPath }).catch(() => null) : null;
+    const other = where?.kind === "other" ? where : null;
     const botHome = isBotHomePath(focusedPath);
-    const resolved = !!focusedPath && !botHome;
-    const bot = context && !resolved ? await adapter.botNamed(context.displayName).catch(() => null) : null;
-    const place = resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
+    const resolved = !!focusedPath && !botHome && where?.kind !== "unknown";
+    const bot = context && !resolved && !other?.server ? await adapter.botNamed(context.displayName).catch(() => null) : null;
+    const place = other?.workspace?.bot ? "bot" : resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
     const leads = await Promise.all(store2.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
@@ -13247,9 +13403,11 @@ function createApi(deps) {
         projectPath: focusedProject?.path ?? null,
         projectName: focusedProject?.name ?? null,
         projectKind: focusedProject?.kind ?? null,
-        hostId: focusedHost,
+        hostId: other?.hostId ?? null,
+        server: other?.server ? { id: other.server.id, name: other.server.name, worktreeId: other.workspace?.worktreeId ?? null, command: openCommand() } : null,
+        silent: where?.kind === "unknown" ? where.silent.map((server) => server.name) : [],
         place,
-        bot: place === "bot" ? { name: bot?.name ?? context.displayName, on: bot?.on ?? null } : null,
+        bot: place === "bot" ? { name: other?.workspace?.bot ?? bot?.name ?? context.displayName, on: other?.server?.name ?? bot?.on ?? null } : null,
         agents: agents.filter((row) => row.terminalId).map((row) => ({ terminalId: row.terminalId, title: row.title, agent: row.agent, state: row.state, role: store2.lead(row.terminalId) ? "lead" : store2.member(row.terminalId) ? "member" : null }))
       } : null,
       leads,
@@ -13258,6 +13416,7 @@ function createApi(deps) {
       presets: await readPresets(orca2),
       settings,
       locale: deps.locale(),
+      server: adapter.onServer ? hostname() : null,
       pluginReady: { cli: adapter.cliPath !== null, problems: deps.problems() }
     };
   }
@@ -13288,8 +13447,10 @@ function createApi(deps) {
   async function onThisHost(path, workspaceId) {
     notInWsl(path);
     if (isBotHomePath(path)) throw new BotHomeError();
-    const host = await adapter.hostOf({ path, workspaceId });
-    if (host) throw new OtherHostError(host);
+    if (!path && !workspaceId) return;
+    const place = await adapter.placeOf({ path, workspaceId });
+    if (place.kind === "other") throw new OtherHostError(place.hostId, place.server?.name);
+    if (place.kind === "unknown") throw new UnknownHostError(path, place.silent.map((server) => server.name));
   }
   async function start(input) {
     await onThisHost(input.newWorkspace && input.projectPath ? input.projectPath : input.workspacePath ?? input.projectPath);
@@ -13388,6 +13549,12 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
     const run = store2.get(input.runId);
     const lead = run ? store2.lead(run.leadAgentId) : void 0;
     if (!run || !lead) return { ok: false, error: "The run was not found." };
+    if (adapter.onServer) return { ok: false, error: "An Orca server has no editor to open the report in; the panel shows the run." };
+    try {
+      await onThisHost(lead.path);
+    } catch (error2) {
+      return { ok: false, error: error2.message };
+    }
     const file = await runReportFile(lead, run.id);
     const workspaces = await adapter.listWorkspaces().catch(() => []);
     const ids = [...new Set([workspaces.find((row) => row.path === lead.path)?.id, lead.workspaceId].filter((id) => !!id))];
@@ -13411,8 +13578,11 @@ ${prompt}`, chatPrompt: chatMarked, surface: "terminal" });
       return { ok: false, error: error2 instanceof Error ? error2.message : String(error2) };
     }
   }
+  const serverPanels = new ServerPanels((args, timeoutMs) => adapter.runCli(args, timeoutMs), adapter.servers);
   return {
     state,
+    /** Shows Ensemble's own panel on a paired server, for the server's workspace that has the focus. */
+    openOnServer: async (input) => serverPanels.open(input),
     openTeamFile: async ({ root, file }) => openFileAt(root, file),
     /** Starts a planner agent that reads the project and writes a team file, opened in the team editor when done. */
     planTeam: async ({ root, goal, name: name2, language, agent, model }) => {
@@ -13434,6 +13604,7 @@ ${prompt}`, focus: false });
       const preset = presetId ? (await readPresets(orca2)).find((entry) => entry.id === presetId) : void 0;
       const team = preset ? { ...structuredClone(preset.team), name: name2.trim() || teamTitle(preset.team), preset: { id: preset.id, name: teamTitle(preset.team) } } : { ...blankTeam(name2.trim()), language: void 0 };
       const file = await saveTeamFile(root, team);
+      if (adapter.onServer) return { file, opened: false };
       const opened = await openFileAt(root, file);
       return { file, opened: opened.ok, error: opened.error };
     },
@@ -13955,7 +14126,7 @@ var CLIENT_SCRIPT = [
   ""
 ].join("\n");
 var SHIM_MARKER = "# Installed by the Ensemble plugin";
-function shellQuote2(value) {
+function shellQuote3(value) {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 function teamScript(fallback) {
@@ -13964,7 +14135,7 @@ function teamScript(fallback) {
     `${SHIM_MARKER} for Orca: runs the agent-team command of the plugin Orca is running now.`,
     'info="$HOME/.orca-ensemble/current.json"',
     'field() { sed -n "s/.*\\"$1\\": *\\"\\([^\\"]*\\)\\".*/\\1/p" "$info" 2>/dev/null | head -n 1; }',
-    `fallback=${shellQuote2(fallback)}`,
+    `fallback=${shellQuote3(fallback)}`,
     "team=$(field team)",
     "bin=$(field bin)",
     'if [ -z "$team" ] && [ -n "$bin" ]; then team="$(dirname "$bin")/agent-team"; fi',
@@ -14014,7 +14185,7 @@ function installAgentTeamCommand(home2, fallback = "") {
 }
 
 // src/worker/listen.ts
-import { chmodSync as chmodSync2, existsSync as existsSync5, lstatSync as lstatSync3, mkdirSync as mkdirSync3, statSync, unlinkSync as unlinkSync2 } from "node:fs";
+import { chmodSync as chmodSync2, existsSync as existsSync5, lstatSync as lstatSync3, mkdirSync as mkdirSync3, statSync as statSync2, unlinkSync as unlinkSync2 } from "node:fs";
 import { connect } from "node:net";
 import { homedir as homedir4 } from "node:os";
 import { dirname as dirname3, sep } from "node:path";
@@ -14023,7 +14194,7 @@ function privateSocketFolder(path, uid = process.getuid?.(), home2 = homedir4())
   const dir = dirname3(path);
   try {
     mkdirSync3(dir, { recursive: true, mode: 448 });
-    const stat2 = dir.startsWith(home2 + sep) ? statSync(dir) : lstatSync3(dir);
+    const stat2 = dir.startsWith(home2 + sep) ? statSync2(dir) : lstatSync3(dir);
     if (!stat2.isDirectory()) return `${dir} is not a folder`;
     if (uid !== void 0 && stat2.uid !== uid) return `${dir} belongs to another user`;
     if ((stat2.mode & 63) !== 0) chmodSync2(dir, 448);
@@ -14250,7 +14421,8 @@ async function activate(orca2) {
       return { directive: value.directive, defaultTeam: value.defaultTeam, language: value.language };
     },
     locale: () => locale,
-    hostOf: (where) => adapter.hostOf(where)
+    hostOf: (where) => adapter.hostOf(where),
+    isHere: async (where) => (await adapter.placeOf(where, true)).kind === "own"
   };
   orca2.hooks.on("agent.launch.before", async (event, next) => next(await onAgentLaunch(hookDeps, event).catch((error2) => {
     orca2.log(`launch hook: ${String(error2)}`);

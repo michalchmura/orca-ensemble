@@ -105,7 +105,7 @@ export interface WorkspaceAgentView {
 
 export interface AppState {
   /** The focused workspace, with its agents. */
-  focused: { workspaceId: string | null; name: string; branch: string; path: string | null; projectId: string | null; projectPath: string | null; projectName: string | null; projectKind: "git" | "folder" | null; /** The host the workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`): teams can't run there. */ hostId?: string | null; /** What the focus is: a workspace with a folder Ensemble can use, a bot's chat (its home holds notes only), or a workspace whose folder Orca doesn't tell this plugin (another computer's, or hidden). Teams start and are edited only for `workspace`. */ place?: "workspace" | "bot" | "unknown"; /** The bot whose chat is focused; `on` names the paired computer it runs on, null for this one or unknown. */ bot?: { name: string; on: string | null } | null; agents: WorkspaceAgentView[] } | null;
+  focused: { workspaceId: string | null; name: string; branch: string; path: string | null; projectId: string | null; projectPath: string | null; projectName: string | null; projectKind: "git" | "folder" | null; /** The host the workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`): teams can't run there. */ hostId?: string | null; /** The paired Orca server it is on, its id there when the server listed it, and the command that shows Ensemble's panel there. */ server?: { id: string; name: string; worktreeId: string | null; command: string } | null; /** Paired servers that didn't answer when nothing showed where the workspace is. */ silent?: string[]; /** What the focus is: a workspace with a folder Ensemble can use, a bot's chat (its home holds notes only), or a workspace whose folder Orca doesn't tell this plugin (another computer's, or hidden). Teams start and are edited only for `workspace`. */ place?: "workspace" | "bot" | "unknown"; /** The bot whose chat is focused; `on` names the paired computer it runs on, null for this one or unknown. */ bot?: { name: string; on: string | null } | null; agents: WorkspaceAgentView[] } | null;
   leads: LeadView[];
   /** Planner agents writing team files in the focused checkout, newest first. */
   planners: { terminalId: string; file: string; goal: string; status: "planning" | "done" | "failed"; errors: string[]; startedAt: string }[];
@@ -113,6 +113,8 @@ export interface AppState {
   presets: Preset[];
   settings: { language: "auto" | PromptLanguage; directive: boolean; defaultTeam: string };
   locale: string;
+  /** The machine's name when a headless Orca server hosts this worker: nothing has the focus there, and it has no editors. */
+  server?: string | null;
   pluginReady: { cli: boolean; problems: string[] };
 }
 

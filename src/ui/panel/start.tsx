@@ -52,7 +52,7 @@ export function StartTab({ state, onStarted }: { state: AppState; onStarted(term
   const canNew = focused?.projectKind === "git" && !!focused.projectPath;
   const suggestedName = (request.trim().split("\n")[0] ?? "").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").slice(0, 36).toLowerCase() || "team-task";
 
-  if (!focused) return <Empty icon="folder">{t("app.start.noWorkspace")}</Empty>;
+  if (!focused) return <Empty icon="folder">{t(state.server ? "app.server.pickFirst" : "app.start.noWorkspace")}</Empty>;
 
   const start = () => {
     if (!choice || !focused.path) return;
@@ -91,7 +91,7 @@ export function StartTab({ state, onStarted }: { state: AppState; onStarted(term
 
       <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
         <span className="label">{t("app.start.where")}</span>
-        <Segmented<"here" | "new"> stretch value={where} onChange={setWhere} options={[{ value: "here", label: t("app.start.here") }, ...(canNew ? [{ value: "new" as const, label: t("app.start.newWorktree") }] : [])]} />
+        <Segmented<"here" | "new"> stretch value={where} onChange={setWhere} options={[{ value: "here", label: t(state.server ? "app.server.checkout" : "app.start.here") }, ...(canNew ? [{ value: "new" as const, label: t("app.start.newWorktree") }] : [])]} />
         {where === "new" && canNew ? (
           <Field label={t("app.start.worktreeName")} hint={t("app.start.worktreeHint", { project: focused.projectName ?? "" })}>
             <input className="input" value={name} placeholder={suggestedName} onChange={(event) => setName(event.target.value)} />
@@ -118,7 +118,7 @@ export function StartTab({ state, onStarted }: { state: AppState; onStarted(term
       </Button>
 
       <div className="sep" />
-      <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
+      {state.server ? null : <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
         <span className="h3">{t("app.start.adoptTitle")}</span>
         <span className="tiny muted">{t("app.start.adoptHint")}</span>
         {loose.length ? loose.map((agent) => (
@@ -137,7 +137,7 @@ export function StartTab({ state, onStarted }: { state: AppState; onStarted(term
             }}>{t("app.start.adopt")}</Button>
           </div>
         )) : <span className="small muted">{t("app.start.noAgents")}</span>}
-      </div>
+      </div>}
 
       <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
         <span className="h3">{t("app.start.nativeTitle")}</span>

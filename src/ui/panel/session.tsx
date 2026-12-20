@@ -149,7 +149,7 @@ function Members({ lead }: { lead: LeadView }) {
   );
 }
 
-function RunSection({ lead }: { lead: LeadView }) {
+function RunSection({ lead, canOpenReport }: { lead: LeadView; canOpenReport: boolean }) {
   const [page, setPage] = useState<ComponentPage | null>(null);
   const run = lead.run;
   useEffect(() => setPage(null), [run?.id]);
@@ -161,14 +161,14 @@ function RunSection({ lead }: { lead: LeadView }) {
     <div className="stack" style={{ "--gap": "8px" } as CSSProperties}>
       <RunOverview run={run} pending={lead.pendingBrief} onOpen={setPage} onFocusAgent={(terminalId) => void call("focus", { terminalId })} />
       <div className="row between">
-        <Button icon="external" size="sm" onClick={() => void call("openReport", { runId: run.id })}>{t("app.openReport")}</Button>
+        {canOpenReport ? <Button icon="external" size="sm" onClick={() => void call("openReport", { runId: run.id })}>{t("app.openReport")}</Button> : null}
         {lead.runCount > 1 ? <span className="tiny muted">{t("app.runs", { count: lead.runCount })}</span> : null}
       </div>
     </div>
   );
 }
 
-export function SessionTab({ state, selected, onSelect, onStart, refresh }: { state: AppState; selected: string | null; onSelect(terminalId: string): void; onStart(): void; refresh(): void }) {
+export function SessionTab({ state, selected, onSelect, onStart, refresh }: { state: AppState; selected: string | null; onSelect(terminalId: string): void; onStart: (() => void) | null; refresh(): void }) {
   const now = useNow(10_000);
   const [showEnded, setShowEnded] = useState(false);
   const focusedPath = state.focused?.path ?? null;
@@ -179,7 +179,7 @@ export function SessionTab({ state, selected, onSelect, onStart, refresh }: { st
     return (
       <div className="stack">
         <Empty icon="users">{t("app.noSession")}</Empty>
-        <Button variant="primary" icon="play" block onClick={onStart}>{t("app.start.title")}</Button>
+        {onStart ? <Button variant="primary" icon="play" block onClick={onStart}>{t("app.start.title")}</Button> : null}
       </div>
     );
   }
@@ -198,7 +198,7 @@ export function SessionTab({ state, selected, onSelect, onStart, refresh }: { st
       <SessionCard lead={current} refresh={refresh} />
       <BriefCallout lead={current} refresh={refresh} />
       <Members lead={current} />
-      <RunSection lead={current} />
+      <RunSection lead={current} canOpenReport={!state.server} />
       <div className="sep" />
       <div className="row between">
         <label className="row tiny muted" style={{ "--gap": "6px", cursor: "pointer" } as CSSProperties}>

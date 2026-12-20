@@ -5,7 +5,8 @@ import type { AppState } from "../../shared/views";
 import { t } from "../i18n";
 import { Badge, Button, Empty, Icon, Spinner } from "../kit";
 import { call } from "../orca";
-import { useTeamFiles } from "./team-files";
+import type { EditedFile } from "./file-editor";
+import { useTeamFiles, type TeamFileEntry } from "./team-files";
 
 function Summary({ team }: { team: Team }) {
   return (
@@ -17,7 +18,7 @@ function Summary({ team }: { team: Team }) {
   );
 }
 
-export function TeamsTab({ state, refresh, onEditPreset }: { state: AppState; refresh(): void; onEditPreset(preset: Preset): void }) {
+export function TeamsTab({ state, refresh, onEditPreset, onEditFile }: { state: AppState; refresh(): void; onEditPreset(preset: Preset): void; onEditFile(edited: EditedFile): void }) {
   const root = state.focused?.path ?? null;
   const { files, reload: load } = useTeamFiles(root);
   const [name, setName] = useState("");
@@ -38,8 +39,15 @@ export function TeamsTab({ state, refresh, onEditPreset }: { state: AppState; re
     }, (reason: unknown) => setRenaming({ id, name: value, error: String(reason) }));
   };
 
-  const open = (file: string) => {
+  const open = (file: string, entries: TeamFileEntry[] = files ?? []) => {
     if (!root) return;
+    // An Orca server has no editor: the panel edits the file itself.
+    if (state.server) {
+      const entry = entries.find((item) => item.file === file);
+      if (entry?.team) onEditFile({ root, file, team: entry.team });
+      else setError(entry?.errors[0] ?? null);
+      return;
+    }
     void call("openTeamFile", { root, file }).then((result) => setError(result.ok ? null : result.error ?? null));
   };
   const create = (presetId?: string, title?: string) => {
@@ -50,6 +58,7 @@ export function TeamsTab({ state, refresh, onEditPreset }: { state: AppState; re
         setName("");
         setError(result.opened ? null : result.error ?? null);
         load();
+        if (state.server) return call("teamFiles", { root }).then((entries) => open(result.file, entries));
       })
       .catch((reason: unknown) => setError(String(reason)))
       .finally(() => setBusy(false));
@@ -58,7 +67,7 @@ export function TeamsTab({ state, refresh, onEditPreset }: { state: AppState; re
   return (
     <div className="stack" style={{ "--gap": "16px" } as CSSProperties}>
       <div className="stack" style={{ "--gap": "8px" } as CSSProperties}>
-        <span className="h3">{state.focused?.name ? t("app.teams.projectTeams", { project: state.focused.projectName ?? state.focused.name }) : t("app.teams.noProject")}</span>
+        <span className="h3">{state.focused?.name ? t("app.teams.projectTeams", { project: state.focused.projectName ?? state.focused.name }) : t(state.server ? "app.server.pickFirst" : "app.teams.noProject")}</span>
         {!root ? null : files === null ? <Spinner /> : files.length ? (
           <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
             {files.map((entry) => (

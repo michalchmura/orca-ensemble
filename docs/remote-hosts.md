@@ -21,48 +21,85 @@ also have given the remote agent a desktop `PATH` entry and a desktop socket pat
 
 ## What this fork does
 
-**Host guard.** Every entry that writes to a workspace or starts agents in it (`start`, `adopt`, `planTeam`,
-`createTeam`, `saveTeam`) first asks Orca which host the workspace is on (`OrcaAdapter.hostOf`: the workspace row's
-`hostId` from `workspace.list`, else its project's from `project.list`). On a host other than `local` it throws
-`OtherHostError` with a message that names the host, instead of reaching the file system. The panel shows that message
-for a focused remote workspace and hides the Start and Teams tabs there; remote projects are left off its project list.
-The launch hooks leave a remote agent's launch exactly as it is (as they already did for WSL), and `@team` in a remote
-agent is not taken as a team start.
+**Nothing is written unless the workspace is shown to be here.** Everything that writes to a workspace or starts agents in
+it (`start`, `adopt`, `planTeam`, `createTeam`, `saveTeam`, `openReport`) first asks `OrcaAdapter.placeOf`:
 
-When the same path is both a local workspace and one on an SSH host (two Linux machines with `/home/me/repo`), a
-lookup by path alone counts it as local; lookups that carry the workspace id (`adopt`, the hooks) tell them apart.
-A failed or empty lookup counts as local, so nothing changes for local workspaces or for Orca builds that don't report
-hosts.
+| What is known | Answer |
+| --- | --- |
+| Orca lists the workspace (or its project) as `local`, and its folder is on this disk | `own`: goes on, no server is asked |
+| Orca lists it on `ssh:…` or `runtime:…` | `other`: refused, naming the host |
+| Orca's lists don't have it, and a paired server does | `other`: refused, naming the server |
+| Orca's lists don't have it, its folder is here, and every paired server answered that it isn't theirs (or there is none) | `own`: a local workspace the lists briefly miss |
+| Anything else: no such folder here, or a server that didn't answer | `unknown`: refused, saying why |
 
-**Remote support where the plugin runs on the workspace's host.** With
-[stablyai/orca#54680](https://github.com/stablyai/orca/pull/54680), a headless Orca server (`orca serve`, orcad) hosts
-plugins itself. Its worker runs on the server, next to the server's workspaces and agents, and the server reports those
-workspaces as `local` (host ids are relative to the serving Orca). So the same guard lets them through with no special
-case: team files are written on the server's disk, the socket is on the server, and the agents the server launches get
-`agent-team` from the server's copy of the plugin. `tests/remote-host.test.ts` covers both sides: an `ssh:`/`runtime:`
-workspace is refused before any folder is made, and a `local` (or host-less) one works as before.
+The writers themselves (`makeInside` in `src/worker/teams.ts`) also never make a workspace's own folder, only folders
+inside one that exists. The same path can be a workspace here and one on a server: a lookup that carries the workspace id
+(`adopt`, the focus, the hooks) tells them apart; by path alone, the local one is meant.
+
+The launch hook leaves an agent's launch alone when the lists name another host (as for WSL). It writes nothing and has
+two seconds, so it asks no server. `@team` makes an agent a lead only where the workspace's folder is on this disk.
+
+**Why a paired server's workspace slipped through before (nq.1, nq.2).** In Orca 1.4.315:
+
+- `workspace.readContext` describes a focused workspace of a paired server from the rows the desktop holds of that server
+  (`resolveRemoteWorkspaceContext`, `MobileRelayHostCatalog.workspaceContext`). It gives the id and path the workspace
+  has *there*, `<repoId>::/home/me/repo` (or `folder:<id>`, without a path, for a bot's home), and no host.
+- `workspace.list` and `project.list` read the desktop's own catalog (`worktree.list`, `repo.list`), which doesn't have
+  that server's workspaces.
+
+So the guard found no row, and "not listed" counted as "local": the Mac ran `mkdir /home/…` itself.
+
+**Which servers there are** comes from Orca's CLI: `orca environment list`, then `orca worktree ps --environment <id>` for
+each (`src/worker/servers.ts`). `worktree ps` without `--environment` is no substitute: its `omittedHostIds` can be empty
+although a server is paired.
+
+## A paired server's workspace in the panel
+
+On the Mac, the panel names the server and offers **Open Ensemble on &lt;server&gt;**. The button:
+
+1. checks that the server has Ensemble and can show its panel (`orca plugin list` and `orca plugin open`, with
+   `--environment`), and otherwise says what is missing and which command installs it;
+2. opens a terminal tab in that workspace on the server that runs `orca plugin open michalchmura.ensemble`, which prints a
+   single-use link.
+
+Cmd/Ctrl-click the link within 2 minutes and press **Open panel**. The notice also shows the command, to run by hand.
+
+**Why the button doesn't open the browser itself.** The link is to the server's loopback address
+(`http://127.0.0.1:<port>`). Orca's window forwards that port to the Mac when the link is clicked in a terminal of that
+server. Neither Orca's CLI nor its plugin API can forward a port, so the plugin would open a link that leads nowhere.
+
+The Mac can run the official Orca app. The server needs the `orca-server` build from
+[michalchmura/orca](https://github.com/michalchmura/orca/releases), v1.4.314-nq.3 or later: plugins on a headless server
+(stablyai/orca#54680) and the panel link are that fork's patches 0001 and 0003.
+
+## Ensemble on a server
+
+A headless Orca server (`orca serve`, orcad) hosts the plugin itself. Its worker runs next to the server's workspaces and
+agents, and the server reports those as `local` (host ids are relative to the serving Orca), so the guard lets them
+through with no special case.
+
+A server has no window, so nothing has the focus and there are no editors. There the panel instead:
+
+- has a **Project** menu; Start and Teams work on the project picked, in its main checkout or a new worktree;
+- opens team files in its own team editor, which writes the file when you edit;
+- leaves out "Make a running agent the lead" and "Open full report" (the Session tab shows the run).
 
 ## What still does not work
 
-- **No panel or editors for a server-hosted plugin.** Orca draws panels and custom editors only for the desktop's own
-  plugins (#54680 says so under "Not in this PR"; stablyai/orca#52269 tracks it). On a server, Ensemble runs without its
-  dashboard, team editor and run report. What works there: `@team` as the first prompt of a terminal agent, `agent-team`
-  inside the team's agents, and the `orca-ensemble` command on the server.
-- **Team files have to be written by hand** (or by the planner agent, through `@team`) on a server, since the team
-  editor is a desktop custom editor. Presets live in the server plugin's own storage, separate from the desktop's.
 - **Plain SSH workspaces stay refused.** An `ssh:` workspace is driven by the desktop over SSH, with no Orca server and
-  no plugin host on the remote machine. To run teams there, run `orca serve` on that machine with a build that includes
-  #54680, install Ensemble on it, and open the workspace through that server (a `runtime:` environment on the desktop,
-  `local` on the server).
-- **Desktop-only calls degrade on a server:** `workspace.readContext` has no focused workspace, `editor.open` has no
-  editor (opening a run report returns "Orca could not open the run report."), and status bar items and notifications
-  have no window. All of these are already caught and ignored.
-- **`Ensemble: Install the orca-ensemble command`** is a command-palette command; on a server it has to be run through
-  Orca's CLI plugin commands, if the server exposes them, or the shim written by hand.
+  no plugin host on the remote machine. To run teams there, run `orca serve` on that machine with the build above,
+  install Ensemble on it, and pair the desktop with it.
+- **Presets are per machine.** They live in each plugin's own storage, so the desktop's are not on the server.
+- **While a paired server doesn't answer**, a local workspace that Orca's lists miss at that moment is refused too, since
+  it can't be told from the server's. Listed local workspaces are not affected.
+- A team file with errors can't be repaired in the server's panel; it shows the first error.
+- `editor.open`, status bar items and notifications have no window on a server.
 
 ## Verification status
 
-- Unit tests: the guard, the panel state and the hooks (`tests/remote-host.test.ts`).
-- Not verified end to end: a real SSH workspace from a macOS desktop, and a headless orcad built with #54680 hosting
-  this plugin. The box this was written on runs a stock Orca whose `orca plugin list` answers
-  `Plugin service is not available on this runtime`.
+- Unit tests (`tests/remote-host.test.ts`): the guard on every write path with the response shapes of Orca 1.4.315, the
+  panel's state, the button's steps and the hooks.
+- Two headless servers on one Linux box, one paired with the other: refusal, the server not answering, the terminal with
+  the link, and the server's panel driven in a browser (pick a project, create and edit a team).
+- Only a Mac can show: that Orca brings the server's new terminal tab to the front, and that Cmd-clicking the link
+  forwards the port.

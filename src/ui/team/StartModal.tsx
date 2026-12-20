@@ -20,14 +20,14 @@ function suggestName(request: string, team: TeamDraft): string {
   return fromRequest || slug(team.name) || "team-session";
 }
 
-export function StartModal({ team, check, onClose, onStarted }: { team: TeamDraft; check: Check; onClose(): void; onStarted(path: string): void }) {
+export function StartModal({ team, check, projectPath: initialProject, onClose, onStarted }: { team: TeamDraft; check: Check; projectPath?: string; onClose(): void; onStarted(path: string): void }) {
   const [request, setRequest] = useState("");
   const [mode, setMode] = useState<TeamMode>(team.mode);
   const [language, setLanguage] = useState<LanguageChoice>(team.language ?? "auto");
   const [where, setWhere] = useState<Where>("here");
   const [state, setState] = useState<AppState | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [projectPath, setProjectPath] = useState("");
+  const [projectPath, setProjectPath] = useState(initialProject ?? "");
   const [name, setName] = useState("");
   const [baseBranch, setBaseBranch] = useState("");
   const [busy, setBusy] = useState(false);
@@ -41,7 +41,9 @@ export function StartModal({ team, check, onClose, onStarted }: { team: TeamDraf
         setState(next);
         const projects = next.projects.filter((project) => project.kind === "git");
         const match = projectOfFocus(projects, next.focused);
-        setProjectPath((current) => current || match?.path || "");
+        setProjectPath((current) => (projects.some((project) => project.path === current) ? current : match?.path || ""));
+        // On an Orca server nothing has the focus, so a worktree is the only place to start from here.
+        if (next.server) setWhere("worktree");
       })
       .catch((reason: Error) => setLoadError(reason?.message ?? String(reason)));
   };
