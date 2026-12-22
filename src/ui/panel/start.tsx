@@ -105,7 +105,7 @@ export function StartTab({ state, onStarted }: { state: AppState; onStarted(term
 
       <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
         <span className="label">{t("app.start.mode")}</span>
-        <Segmented<TeamMode | "team-default"> stretch value={mode} onChange={setMode} options={[{ value: "team-default", label: choice ? `${t(`mode.${choice.team.mode}`)} ✓` : "—", title: t("mode.fromFile") }, ...TEAM_MODES.filter((entry) => entry !== choice?.team.mode).map((entry) => ({ value: entry, label: t(`mode.${entry}`), title: t(`mode.${entry}Hint`) }))]} />
+        <Segmented<TeamMode | "team-default"> stretch value={mode} onChange={setMode} options={[{ value: "team-default", label: t("mode.followConfig"), title: choice ? `${t("mode.fromFile")} ${t(`mode.${choice.team.mode}`)}` : t("mode.fromFile") }, ...TEAM_MODES.map((entry) => ({ value: entry, label: t(`mode.${entry}`), title: t(`mode.${entry}Hint`) }))]} />
         <span className="tiny muted">{t(`mode.${mode === "team-default" ? choice?.team.mode ?? "auto" : mode}Hint`)}</span>
       </div>
 

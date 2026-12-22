@@ -216,6 +216,7 @@ export const STRINGS = {
    "pillDelegation": "Mode: Delegation",
    "pillTitle": "Collaboration mode of this session",
    "fromFile": "(team file)",
+   "followConfig": "Follow config",
    "switchFailed": "Could not switch the mode: {{error}}"
   },
   "session": {
@@ -881,6 +882,7 @@ export const STRINGS = {
    "pillDelegation": "模式：委派",
    "pillTitle": "本会话的协作模式",
    "fromFile": "（团队文件）",
+   "followConfig": "跟随配置",
    "switchFailed": "切换模式失败：{{error}}"
   },
   "session": {
@@ -1547,6 +1549,7 @@ export const STRINGS = {
    "pillDelegation": "模式：委派",
    "pillTitle": "本工作階段的協作模式",
    "fromFile": "（團隊檔案）",
+   "followConfig": "跟隨設定",
    "switchFailed": "切換模式失敗：{{error}}"
   },
   "session": {

@@ -5,7 +5,7 @@ import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { outdatedTaiwanTerms } from "./taiwan-terms";
 import { OrcaAdapter, type OrcaWorker } from "../src/worker/adapter";
-import { advance, handleShim, initCollaboration, onAgentStatus, reconcile } from "../src/worker/collab";
+import { advance, handleShim, initCollaboration, onAgentStatus, reconcile, reports, trySummarize } from "../src/worker/collab";
 import { createApi } from "../src/worker/api";
 import { LAUNCH_MARKER, onAgentLaunch, onAgentPrompt, OPENCODE_HOOK_BUDGET_MS, parseDirective, shellQuote, shellTokens, shellWords, takeHookLaunchNote, type HookDeps } from "../src/worker/hooks";
 import { detectOrchestration, resetOrchestrationSupport } from "../src/worker/orchestra";
@@ -675,6 +675,32 @@ describe("swarm mode through agent-team", () => {
     const entry = store.leadRun("lead1", true)!.members[0]!;
     const launch = fake.launched.find((item) => item.terminalId === entry.agentId)!;
     expect(launch.prompt).toContain("agent-team handoff");
+  });
+
+  it("records the lead's reply as the swarm summary once all members have returned", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const run = store.leadRun("lead1", true)!;
+    const entry = run.members[0]!;
+    fake.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await shim(entry.agentId, "handoff", { to: "checker", context: "done writing" });
+    const run2 = store.leadRun("lead1", true)!;
+    const checker = run2.members.find((m) => m.role === "checker")!;
+    await shim(checker.agentId, "report", { result: "Checked: all green." });
+    await shim(entry.agentId, "report", { result: "Wrote notes/a.txt" });
+    // All returned; mark lead idle, inject its reply, then call trySummarize directly.
+    // (onAgentStatus retries with 1.5/4/9s sleeps — too slow for a unit test.)
+    fake.idle("lead1");
+    reports.set("lead1", "Great work: docs written and verified.");
+    const done = await trySummarize("lead1");
+    expect(done).toBe(true);
+    const after = store.leadRun("lead1", false)!;
+    expect(after.handoffs.some((h) => h.kind === "summary" && h.context === "Great work: docs written and verified.")).toBe(true);
   });
 });
 

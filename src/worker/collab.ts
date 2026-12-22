@@ -2591,5 +2591,5 @@ export async function handleShim(request: ShimRequest, caller: ShellCaller | nul
   }
 }
 
-export { advance, endLead, lastMessage, leadContext, reconcile, sendIfIdle, userConfirmed };
+export { advance, endLead, lastMessage, leadContext, reconcile, reports, sendIfIdle, trySummarize, userConfirmed };
 export type { LeadContext };
