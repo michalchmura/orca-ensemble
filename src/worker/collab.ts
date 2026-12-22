@@ -85,6 +85,10 @@ export function initCollaboration(adapter: OrcaAdapter, runs: Store, readTeam: t
     const member = store.member(handle);
     return store.lead(handle)?.path ?? (member ? store.lead(member.leadTerminalId)?.path : null) ?? null;
   };
+  adapter.chatWorkspaceId = (handle) => {
+    const member = store.member(handle);
+    return store.lead(handle)?.workspaceId ?? (member ? store.lead(member.leadTerminalId)?.workspaceId : null) ?? null;
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -215,7 +219,7 @@ async function isIdleAgent(terminalId: string, workspaceId: string | null): Prom
   if (!orca().stateOf(terminalId)) {
     // A chat is found in its team's workspace.
     const lead = store.lead(store.member(terminalId)?.leadTerminalId ?? terminalId);
-    const probed = await orca().probeState(terminalId, lead?.path);
+    const probed = await orca().probeState(terminalId, lead?.path, lead?.workspaceId);
     return probed === "done" || probed === "waiting";
   }
   if (orca().isIdle(terminalId)) return true;
@@ -305,11 +309,11 @@ async function dispatch(ctx: LeadContext, leadId: string, spec: MemberSpec, prom
   let started: { terminalId: string; surface: Surface; note: LaunchNote };
   try {
     // As the lead when it is the one calling: the launch then shows in its chat as a handoff to this member.
-    started = await orca().launch({ path: ctx.lead.path, agent: spec.agent, model, effort: spec.effort, openCodeAgent: spec.openCodeAgent, prompt: wanted === "chat" ? forChat : forTerminal, chatPrompt: forChat, surface: wanted, as: leadId });
+    started = await orca().launch({ path: ctx.lead.path, workspaceId: ctx.lead.workspaceId, agent: spec.agent, model, effort: spec.effort, openCodeAgent: spec.openCodeAgent, prompt: wanted === "chat" ? forChat : forTerminal, chatPrompt: forChat, surface: wanted, as: leadId });
   } catch (error) {
     if (!(error instanceof LaunchRefused) || wanted !== "chat") throw error;
     notes = [inLanguage(lang, `${spec.name}: this Orca cannot open ${spec.agent} as a chat here; started it in a terminal instead.`, `${spec.name}：Orca 这个版本不能以图形界面打开 ${spec.agent}，改用命令行（终端）。`, `${spec.name}：Orca 這個版本不能以圖形介面開啟 ${spec.agent}，改用命令列（終端）。`)];
-    started = await orca().launch({ path: ctx.lead.path, agent: spec.agent, model, effort: spec.effort, openCodeAgent: spec.openCodeAgent, prompt: forTerminal, surface: "terminal", as: leadId });
+    started = await orca().launch({ path: ctx.lead.path, workspaceId: ctx.lead.workspaceId, agent: spec.agent, model, effort: spec.effort, openCodeAgent: spec.openCodeAgent, prompt: forTerminal, surface: "terminal", as: leadId });
   }
   if (store.lead(leadId)?.endedAt) {
     await orca().closeTerminal(started.terminalId);

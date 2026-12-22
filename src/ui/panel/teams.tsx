@@ -19,7 +19,9 @@ function Summary({ team }: { team: Team }) {
 }
 
 export function TeamsTab({ state, refresh, onEditPreset, onEditFile }: { state: AppState; refresh(): void; onEditPreset(preset: Preset): void; onEditFile(edited: EditedFile): void }) {
-  const root = state.focused?.path ?? null;
+  const focused = state.focused;
+  const remote = !!focused?.hostId && focused.hostId !== "local";
+  const root = remote ? null : focused?.path ?? null;
   const { files, reload: load } = useTeamFiles(root);
   const [name, setName] = useState("");
   const [busy, setBusy] = useState(false);
@@ -68,7 +70,8 @@ export function TeamsTab({ state, refresh, onEditPreset, onEditFile }: { state: 
     <div className="stack" style={{ "--gap": "16px" } as CSSProperties}>
       <div className="stack" style={{ "--gap": "8px" } as CSSProperties}>
         <span className="h3">{state.focused?.name ? t("app.teams.projectTeams", { project: state.focused.projectName ?? state.focused.name }) : t(state.server ? "app.server.pickFirst" : "app.teams.noProject")}</span>
-        {!root ? null : files === null ? <Spinner /> : files.length ? (
+        {remote ? <div className="callout small" style={{ "--tone": "var(--bad)" } as CSSProperties}>{t("app.localOnly")}</div> : null}
+        {remote || !root ? null : files === null ? <Spinner /> : files.length ? (
           <div className="stack" style={{ "--gap": "6px" } as CSSProperties}>
             {files.map((entry) => (
               <button key={entry.file} type="button" className="card click stack" style={{ "--gap": "3px", textAlign: "left" } as CSSProperties} onClick={() => open(entry.file)}>
@@ -108,7 +111,7 @@ export function TeamsTab({ state, refresh, onEditPreset, onEditFile }: { state: 
             <input className="input" value={planName} placeholder={t("app.teams.newName")} onChange={(event) => setPlanName(event.target.value)} />
             <Button icon="sparkles" disabled={planning} onClick={() => {
               setPlanning(true);
-              void call("planTeam", { root, goal, name: planName.trim() || "team" }).then(() => { setGoal(""); refresh(); }, (reason: unknown) => setError(String(reason))).finally(() => setPlanning(false));
+              void call("planTeam", { root, workspaceId: state.focused?.workspaceId ?? undefined, goal, name: planName.trim() || "team" }).then(() => { setGoal(""); refresh(); }, (reason: unknown) => setError(String(reason))).finally(() => setPlanning(false));
             }}>{t("app.teams.planGo")}</Button>
           </div>
           {state.planners.map((job) => (

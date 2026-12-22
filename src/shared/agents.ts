@@ -26,6 +26,21 @@ export const SHARED_TOOL_PROCESS_AGENTS: ReadonlySet<string> = new Set(["antigra
 
 export const canChat = (agent: string): boolean => CHAT_AGENTS.has(agent.trim());
 
+/**
+ * The command an agent's CLI runs as, where it is not the agent's id (Orca's detectCmd): a team names the id, a shell
+ * finds the command. claude-agent-teams is claude run by Orca.
+ */
+export const AGENT_COMMANDS: Readonly<Record<string, string>> = {
+  antigravity: "agy",
+  "claude-agent-teams": "claude",
+  cursor: "cursor-agent",
+  dsh: "dsh-tui",
+  kiro: "kiro-cli",
+  "qwen-code": "qwen",
+};
+
+export const agentCommand = (agent: string): string => AGENT_COMMANDS[agent] ?? agent;
+
 /** Agents the editor offers the chat-or-terminal choice for: the ones above, opencode, and dsh (a model works only in its chat). */
 export const CHAT_OFFERED: ReadonlySet<string> = new Set([...CHAT_AGENTS, "opencode", "dsh"]);
 

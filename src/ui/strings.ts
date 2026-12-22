@@ -635,6 +635,7 @@ export const STRINGS = {
     "planFailed": "{{file}} has problems",
     "create": "Create"
    },
+   "localOnly": "Ensemble supports local workspaces only. This workspace is on a remote host; SSH and remote Orca servers are not supported yet.",
    "problems": "Setup problems",
    "botChat": "This is the chat of the bot {{bot}}. A bot's home holds its notes only, so Ensemble doesn't put teams there and Start and Teams are off. Ask the bot to run a team in one of your projects; it runs this on its computer (orca-ensemble skill prints the how-to). Or focus a project's workspace to use this panel.",
    "botChatOn": "This is the chat of the bot {{bot}}, which runs on {{on}}. A bot's home holds its notes only, and this copy of Ensemble can't reach that computer, so Start and Teams are off here. Ask the bot to run a team in one of its projects; it runs this with the Ensemble installed on {{on}} (orca-ensemble skill prints the how-to).",
@@ -1298,6 +1299,7 @@ export const STRINGS = {
     "planFailed": "{{file}} 有问题",
     "create": "创建"
    },
+   "localOnly": "Ensemble 目前只支持本地工作区。这个工作区在远程主机上，暂不支持 SSH 和远程 Orca 服务器。",
    "problems": "配置问题",
    "botChat": "这是机器人 {{bot}} 的对话。机器人的主目录只存放它的笔记，所以 Ensemble 不会在那里放团队，「开始」和「团队」已关闭。请让机器人在你的某个项目里运行团队，它会在自己的电脑上执行下面的命令（orca-ensemble skill 会打印说明）。或者聚焦某个项目的工作区来使用此面板。",
    "botChatOn": "这是机器人 {{bot}} 的对话，它运行在 {{on}}。机器人的主目录只存放它的笔记，而这里的 Ensemble 无法访问那台电脑，所以「开始」和「团队」已关闭。请让机器人在它的某个项目里运行团队，它会用 {{on}} 上安装的 Ensemble 执行下面的命令（orca-ensemble skill 会打印说明）。",
@@ -1964,6 +1966,7 @@ export const STRINGS = {
     "planFailed": "{{file}} 有問題",
     "create": "建立"
    },
+   "localOnly": "Ensemble 目前只支援本機工作區。這個工作區在遠端主機上，暫不支援 SSH 和遠端 Orca 伺服器。",
    "problems": "設定問題",
    "botChat": "這是機器人 {{bot}} 的對話。機器人的主目錄只存放它的筆記，所以 Ensemble 不會在那裡放團隊，「開始」和「團隊」已關閉。請讓機器人在你的某個專案裡執行團隊，它會在自己的電腦上執行下面的指令（orca-ensemble skill 會印出說明）。或者聚焦某個專案的工作區來使用這個面板。",
    "botChatOn": "這是機器人 {{bot}} 的對話，它在 {{on}} 上執行。機器人的主目錄只存放它的筆記，而這裡的 Ensemble 無法連到那台電腦，所以「開始」和「團隊」已關閉。請讓機器人在它的某個專案裡執行團隊，它會用 {{on}} 上安裝的 Ensemble 執行下面的指令（orca-ensemble skill 會印出說明）。",

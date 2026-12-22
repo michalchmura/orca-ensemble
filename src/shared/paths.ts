@@ -76,6 +76,18 @@ export function baseName(path: string, os: NodeJS.Platform = process.platform): 
 }
 
 /**
+ * A workspace id from Orca (`<projectId>::<path>`) as its parts. A folder workspace adds an instance suffix
+ * (`::workspace:<uuid>`), which is not part of the folder's path (#49).
+ */
+export function workspaceParts(workspaceId: string | null | undefined): { projectId: string | null; path: string | null } {
+  if (!workspaceId) return { projectId: null, path: null };
+  const at = workspaceId.indexOf("::");
+  if (at < 0) return { projectId: null, path: null };
+  const path = workspaceId.slice(at + 2).replace(/::workspace:[0-9a-f-]{36}$/, "");
+  return { projectId: workspaceId.slice(0, at), path };
+}
+
+/**
  * Whether a Windows workspace path is inside WSL: `\\wsl.localhost\…` or `\\wsl$\…`, also as a device path
  * (`\\?\UNC\wsl$\…`, `\\.\UNC\…`), with either separator, in any case.
  * Orca's plugin guide asks a launch hook to leave those launches alone: the desktop's paths and the worker's pipe mean

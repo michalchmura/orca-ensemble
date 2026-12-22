@@ -290,6 +290,32 @@ describe("delegation through agent-team", () => {
     expect(delegated.text).not.toContain("busy");
     expect(restarted.launched).toEqual([]);
     expect(restarted.sent.filter((entry) => entry.terminalId === old).at(-1)?.text).toContain("Write notes/b.txt");
+    expect(restarted.listCalls[0]).toEqual(["agent", "list", "--worktree", "id:w"]);
+  });
+
+  it("lists chats by path when the lead has no workspace id (#49)", async () => {
+    class RestartedOrca extends FakeOrca {
+      listCalls: string[][] = [];
+      override async runCli<T>(args: string[]): Promise<T> {
+        if (args[0] !== "agent" || args[1] !== "list") return super.runCli<T>(args);
+        this.listCalls.push(args);
+        return { agents: [] } as T;
+      }
+    }
+    const restarted = new RestartedOrca();
+    initCollaboration(restarted, store, async (session) => ({ team: session.team, source: "the test team" }), "/plugins/ensemble/bin/agent-team");
+    const chatted = checkTeam({
+      version: 1,
+      name: "chat",
+      mode: "delegation",
+      lead: { agent: "claude", model: "haiku", surface: "terminal" },
+      roles: [{ name: "writer", agent: "codex", model: "gpt-5.5", surface: "chat", folders: ["notes"], instructions: "Writes notes." }],
+    });
+    if (!chatted.ok) throw new Error(chatted.errors.join("\n"));
+    await store.setLead({ ...lead("delegation"), workspaceId: null, team: chatted.team });
+    const old = "structured-agent-session-old2";
+    await store.setMember({ terminalId: old, leadTerminalId: "lead1", role: "writer", agent: "codex", model: "gpt-5.5", surface: "chat", title: "writer", createdAt: new Date(Date.now() - 86_400_000).toISOString() });
+    await shim("lead1", "delegate", { tasks: [{ role: "writer", task: "Write notes/c.txt" }], title: "Docs" });
     expect(restarted.listCalls[0]).toEqual(["agent", "list", "--worktree", `path:${root}`]);
   });
 

@@ -10,7 +10,7 @@ import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
 import { delimiter, dirname, join, posix, win32 } from "node:path";
 import { CHAT_HANDLE_PREFIX, chatHandleFromPaneKey, chatSessionId, isChatHandle, parseOmpModels, parsePiModels, type Surface } from "../shared/agents";
-import { commandLineTooLong, orcaCliName } from "../shared/paths";
+import { commandLineTooLong, orcaCliName, workspaceParts } from "../shared/paths";
 import { isOwnHost, LOCAL_HOST } from "../shared/hosts";
 import { botListings, type BotListing } from "../shared/bots";
 import { PairedServers, type PairedServer, type ServerWorkspace } from "./servers";
@@ -70,6 +70,19 @@ export function launchRefusal(message: string, code?: string): LaunchRefusal | n
   if (/does not support (?:--)?effort/i.test(message)) return "effort";
   if (/\b(?:unknown|unsupported|invalid|unavailable) effort\b|effort\b[^.\n]*\b(?:not found|not available|not supported|unavailable)/i.test(message)) return "effort";
   return null;
+}
+
+const WORKTREE_SELECTOR_PREFIX = /^(?:id|folder|path|name|branch|identity|issue):/;
+
+/** An Orca `--worktree` selector for a workspace id when known, else its path. Ids that already carry a selector
+ * prefix are passed through so they are not double-prefixed. */
+export function worktreeSelector(workspaceId?: string | null, path?: string | null): string | null {
+  if (workspaceId) {
+    if (WORKTREE_SELECTOR_PREFIX.test(workspaceId) || workspaceId === "current" || workspaceId === "active") return workspaceId;
+    if (workspaceId.startsWith("wt2:")) return `identity:${workspaceId}`;
+    return `id:${workspaceId}`;
+  }
+  return path ? `path:${path}` : null;
 }
 
 export interface WorkspaceRow {
@@ -302,6 +315,8 @@ export class OrcaAdapter {
   private readonly chatsBySession = new Map<string, string>();
   /** The workspace path a message to a chat is sent from (the team's), set by the collaboration code. */
   chatHome: (handle: string) => string | null = () => null;
+  /** The workspace id a message to a chat is sent from, set by the collaboration code; null when unknown. */
+  chatWorkspaceId: (handle: string) => string | null = () => null;
   /** The lead of a chat's team (or the chat itself when it leads), set by the collaboration code. */
   chatLead: (handle: string) => string | null = () => null;
   /** The `agent-team` command, for agents whose shell has no PATH from the launch hook (chats). */
@@ -462,7 +477,15 @@ export class OrcaAdapter {
       const result = { agents: listed.agents.map((row) => (row.terminalId || !row.sessionId || !this.chatsBySession.has(row.sessionId) ? row : { ...row, terminalId: this.chatsBySession.get(row.sessionId)! })) };
       if (scoped || !workspaceId) return result.agents;
       const focused = await this.focusedWorkspace().catch(() => null);
-      const same = (a?: string | null, b?: string | null) => !!a && !!b && (a === b || a.endsWith(`::${b.split("::").pop()}`) || b.endsWith(`::${a.split("::").pop()}`));
+      const same = (a?: string | null, b?: string | null) => {
+        if (!a || !b) return false;
+        if (a === b) return true;
+        const pa = workspaceParts(a);
+        const pb = workspaceParts(b);
+        // Two full workspace ids differ only when they name different workspaces (folder workspaces share a path).
+        if (pa.projectId && pb.projectId) return false;
+        return (pa.path ?? a) === (pb.path ?? b);
+      };
       return focused?.workspaceId && same(focused.workspaceId, workspaceId) ? result.agents : [];
     } catch {
       return [];
@@ -475,10 +498,10 @@ export class OrcaAdapter {
    * chat's workspace). Cached for 10 s; null when the terminal is gone or the chat isn't listed.
    */
   private probes = new Map<string, { at: number; state: AgentState | null }>();
-  async probeState(terminalId: string, path?: string | null): Promise<AgentState | null> {
+  async probeState(terminalId: string, path?: string | null, workspaceId?: string | null): Promise<AgentState | null> {
     const known = this.agents.get(terminalId);
     if (known) return known.state;
-    if (isChatHandle(terminalId)) return ((await this.listedChats(path)) ?? (path ? await this.listedChats() : null))?.get(terminalId) ?? null;
+    if (isChatHandle(terminalId)) return ((await this.listedChats(path, workspaceId)) ?? (path || workspaceId ? await this.listedChats() : null))?.get(terminalId) ?? null;
     const cached = this.probes.get(terminalId);
     if (cached && Date.now() - cached.at < 10_000) return cached.state;
     let state: AgentState | null = null;
@@ -499,12 +522,13 @@ export class OrcaAdapter {
    * started sends none (#38). Cached for 10 s; null when the CLI can't tell.
    */
   private chatListings = new Map<string, { at: number; chats: Promise<Map<string, AgentState> | null> }>();
-  private listedChats(path?: string | null): Promise<Map<string, AgentState> | null> {
-    const scope = path ?? "";
+  private listedChats(path?: string | null, workspaceId?: string | null): Promise<Map<string, AgentState> | null> {
+    const scope = workspaceId ?? path ?? "";
     const cached = this.chatListings.get(scope);
     if (cached && Date.now() - cached.at < 10_000) return cached.chats;
     type Listed = { agents?: { kind?: string; orcaSessionId?: string; paneKey?: string; state?: AgentState }[] };
-    const chats = this.runCli<Listed>(["agent", "list", ...(path ? ["--worktree", `path:${path}`] : [])], 15_000)
+    const selector = worktreeSelector(workspaceId, path);
+    const chats = this.runCli<Listed>(["agent", "list", ...(selector ? ["--worktree", selector] : [])], 15_000)
       .then((result) => {
         const states = new Map<string, AgentState>();
         for (const row of result.agents ?? []) {
@@ -546,9 +570,9 @@ export class OrcaAdapter {
     if (!where.workspaceId && !where.path) return null;
     const { workspaces, projects } = await this.hostLists();
     const id = where.workspaceId ?? null;
-    const split = id?.indexOf("::") ?? -1;
-    const idProject = id && split > 0 ? id.slice(0, split) : null;
-    const path = where.path ?? (id && split > 0 ? id.slice(split + 2) : null);
+    const parts = workspaceParts(id);
+    const idProject = parts.projectId || null;
+    const path = where.path ?? parts.path;
     const host = (value: string | null | undefined) => (isOwnHost(value) ? LOCAL_HOST : value!);
     const projectHost = (projectId: string | null | undefined) => host(projects.find((entry) => entry.id === projectId)?.hostId);
     // The same path can be a local workspace and one on another host (`/home/me/repo` on two Linux machines): by path
@@ -585,7 +609,7 @@ export class OrcaAdapter {
    */
   async placeOf(where: { workspaceId?: string | null; path?: string | null }, quick = false): Promise<WorkspacePlace> {
     const id = where.workspaceId ?? null;
-    const path = where.path ?? (id?.includes("::") ? id.slice(id.indexOf("::") + 2) : null);
+    const path = where.path ?? workspaceParts(id).path;
     const listed = await this.listedHost({ workspaceId: id, path });
     const here = isFolderHere(path);
     if (listed === LOCAL_HOST && here) return { kind: "own" };
@@ -814,17 +838,19 @@ export class OrcaAdapter {
    * prompt. When Orca refuses the model, the launch is retried where the model works (an agent that takes one only as a
    * chat) or without it, and `note` says which. Throws LaunchRefused when Orca refuses the surface before starting.
    */
-  async launch(input: { path: string; agent: string; model?: string; effort?: string; openCodeAgent?: string; prompt: string; chatPrompt?: string; focus?: boolean; surface?: Surface; as?: string | null }): Promise<{ terminalId: string; surface: Surface; note: LaunchNote }> {
+  async launch(input: { path: string; workspaceId?: string | null; agent: string; model?: string; effort?: string; openCodeAgent?: string; prompt: string; chatPrompt?: string; focus?: boolean; surface?: Surface; as?: string | null }): Promise<{ terminalId: string; surface: Surface; note: LaunchNote }> {
     return this.withModelFallback(input, (reduced) => this.launchOnce({ ...input, ...reduced }));
   }
 
   /** A launch exactly as asked; a model Orca won't pass is LaunchRefused, for `launch` to retry. */
-  private async launchOnce(input: { path: string; agent: string; model?: string; effort?: string; openCodeAgent?: string; prompt: string; focus?: boolean; surface?: Surface; as?: string | null }): Promise<{ terminalId: string; surface: Surface; hookNote: LaunchNote }> {
+  private async launchOnce(input: { path: string; workspaceId?: string | null; agent: string; model?: string; effort?: string; openCodeAgent?: string; prompt: string; focus?: boolean; surface?: Surface; as?: string | null }): Promise<{ terminalId: string; surface: Surface; hookNote: LaunchNote }> {
     const surface = input.surface ?? "terminal";
     const marker = input.prompt.match(/^\[ensemble:(L[0-9A-F]{8})\](?:\n|$)/);
     const launchId = marker?.[1] ?? null;
     const hookModel = input.agent === "opencode2" && surface === "terminal" && !!launchId;
-    const args = ["agent", "launch", "--agent", input.agent, "--worktree", `path:${input.path}`, "--surface", surface, "--prompt", this.launchPrompt(input.agent, surface, input.prompt, input.openCodeAgent)];
+    // The workspace id resolves the lead's own workspace when several Orca workspaces share its folder (#49).
+    const worktree = worktreeSelector(input.workspaceId, input.path) ?? `path:${input.path}`;
+    const args = ["agent", "launch", "--agent", input.agent, "--worktree", worktree, "--surface", surface, "--prompt", this.launchPrompt(input.agent, surface, input.prompt, input.openCodeAgent)];
     if (input.model && !hookModel) args.push("--model", input.model);
     if (input.model && input.effort && !hookModel) args.push("--effort", input.effort);
     const focusAfterLaunch = input.focus && deferOpenCodeFocus(input.agent, surface);
@@ -852,7 +878,7 @@ export class OrcaAdapter {
    * chat (`"chat"`); any other agent Orca won't give a model is started without it (`"model"`), and its own configured
    * model applies; an effort Orca won't pass is dropped alone (`"effort"`). A chat refusal stays a LaunchRefused for the caller, which retries in a terminal.
    */
-  private async withModelFallback<R extends { terminalId: string; surface: Surface; hookNote?: LaunchNote }>(input: { model?: string; effort?: string; surface?: Surface; chatPrompt?: string }, run: (input: { model?: string; effort?: string; surface?: Surface; prompt?: string }) => Promise<R>): Promise<Omit<R, "hookNote"> & { note: LaunchNote }> {
+  private async withModelFallback<R extends { terminalId: string; surface: Surface; hookNote?: LaunchNote }>(input: { model?: string; effort?: string; surface?: Surface; chatPrompt?: string }, run: (input: { model?: string; effort?: string; surface?: Surface; prompt?: string; workspaceId?: string | null }) => Promise<R>): Promise<Omit<R, "hookNote"> & { note: LaunchNote }> {
     const surface = input.surface ?? "terminal";
     try {
       const { hookNote, ...rest } = await run(input);
@@ -936,15 +962,17 @@ export class OrcaAdapter {
 
   // ----- Mail to chats
 
-  /** The quiet terminal each workspace's mail to chats is sent from, by workspace path. */
+  /** The quiet terminal each workspace's mail to chats is sent from, by workspace id (or path when no id is known). */
   private readonly senders = new Map<string, string>();
 
   /** The terminal mail to chats in the workspace at `path` comes from, made when there is none. */
-  private async sender(path: string): Promise<string> {
-    const known = this.senders.get(path);
+  private async sender(path: string, workspaceId?: string | null): Promise<string> {
+    const key = workspaceId ?? path;
+    const known = this.senders.get(key);
     if (known && (await this.terminalAlive(known))) return known;
-    const created = await this.runCli<{ terminal: { handle: string } }>(["terminal", "create", "--worktree", `path:${path}`, "--title", "[MC] Ensemble", "--command", senderCommand()], 60_000);
-    this.senders.set(path, created.terminal.handle);
+    const selector = worktreeSelector(workspaceId, path) ?? `path:${path}`;
+    const created = await this.runCli<{ terminal: { handle: string } }>(["terminal", "create", "--worktree", selector, "--title", "[MC] Ensemble", "--command", senderCommand()], 60_000);
+    this.senders.set(key, created.terminal.handle);
     return created.terminal.handle;
   }
 
@@ -965,6 +993,7 @@ export class OrcaAdapter {
     };
     const home = this.chatHome(handle);
     if (!home) return false;
+    const homeWorkspaceId = this.chatWorkspaceId(handle);
     const subject = (text.replace(/^\[[^\]]*\]\s*/, "").split("\n").find((line) => line.trim()) ?? "Ensemble").trim().slice(0, 80) || "Ensemble";
     // The lead is calling: the message goes out from the lead's own shell, as the lead (no sender terminal needed).
     const lead = this.chatLead(handle);
@@ -978,7 +1007,7 @@ export class OrcaAdapter {
       }
     }
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      const from = await this.sender(home);
+      const from = await this.sender(home, homeWorkspaceId);
       try {
         await botTyped((extra) => this.runCli(["orchestration", "send", "--from", from, "--to", `orca_session_id:${chatSessionId(handle)}`, "--subject", subject, "--body", text, ...extra], 30_000));
         this.noteWorking(handle);
@@ -986,7 +1015,7 @@ export class OrcaAdapter {
       } catch (error) {
         const code = (error as { code?: string }).code ?? "";
         if (/sender|terminal_not_found|no_active/i.test(code) && attempt === 0) {
-          this.senders.delete(home);
+          this.senders.delete(homeWorkspaceId ?? home);
           continue;
         }
         if (code === "session_not_found" || code === "session_closed") this.goneChats.add(handle);

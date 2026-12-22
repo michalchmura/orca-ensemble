@@ -345,7 +345,7 @@ describe("starting a team from the panel on Windows", () => {
 
 describe("the project the start dialog picks", () => {
   const project = (id: string, path: string): ProjectView => ({ id, name: id.toLowerCase(), path, kind: "git", hostId: "local", teams: [] });
-  const focus = (path: string, projectId: string | null): AppState["focused"] => ({ workspaceId: null, name: "feature", branch: "feature", path, projectId, projectPath: null, projectName: null, projectKind: "git", agents: [] });
+  const focus = (path: string, projectId: string | null): AppState["focused"] => ({ workspaceId: null, name: "feature", branch: "feature", path, hostId: "local", projectId, projectPath: null, projectName: null, projectKind: "git", agents: [] });
   const a = project("A", "C:\\src\\a");
   const b = project("B", "C:\\src\\b");
 
