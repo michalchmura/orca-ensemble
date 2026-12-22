@@ -61,12 +61,13 @@ beforeEach(() => {
   writeFileSync(join(fork, "hooks", "update"), '#!/bin/sh\n[ "$1" != refs/heads/nq/main ] || { echo "GH006: Protected branch update failed" >&2; exit 1; }\n', { mode: 0o755 });
   mkdirSync(join(root, "bin"));
   writeFileSync(join(root, "bin", "gh"), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
-  gh({ prs: [], checks: [], releases: [], conclusion: "success", mayCreate: true });
-});
+  gh({ prs: [], runs: [], releases: [], mayCreate: true });
+}, 60_000); // Seeding the repositories passes the default 10 s on a busy machine, and this suite gates releases.
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-// Just enough of gh: pull requests, check runs, ci.yml dispatches and releases, kept in gh.json next to the
-// repositories. --jq programs are not run; it prints what they would. merge refuses an unchecked commit, as GitHub does.
+// Just enough of gh: pull requests, their CI runs and releases, kept in gh.json next to the repositories. --jq programs
+// are not run; it prints what they would. As on GitHub, the CI run of a pull request opened with GITHUB_TOKEN waits for
+// a person's approval, and merge refuses a commit without a passing one.
 const FAKE_GH = String.raw`
 const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
 const root = path.dirname(__dirname), file = path.join(root, "gh.json"), fork = path.join(root, "fork.git");
@@ -75,16 +76,16 @@ const opt = (name) => a[a.indexOf(name) + 1];
 const git = (...args) => execFileSync("git", args, { cwd: fork, encoding: "utf8" }).trim();
 const die = (text) => { fs.writeFileSync(file, JSON.stringify(s)); console.error(text); process.exit(1); };
 (s.log ??= []).push(a.join(" "));
-const passed = (sha) => s.checks.filter((c) => c.sha === sha).at(-1)?.conclusion === "success";
+const passed = (sha) => s.runs.filter((run) => run.sha === sha).at(-1)?.conclusion === "success";
 switch (a.slice(0, 2).join(" ")) {
   case "pr list": for (const p of s.prs) if (p.open) console.log(p.number + " " + p.branch); break;
   case "pr create":
     if (!s.mayCreate) die("pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)");
     s.prs.push({ number: 40 + s.prs.length, branch: opt("--head"), title: opt("--title"), open: true });
+    s.runs.push({ sha: git("rev-parse", opt("--head")), conclusion: "action_required" });
     console.log("https://github.com/o/r/pull/" + s.prs.at(-1).number);
     break;
   case "pr close": s.prs.find((p) => p.number == a[2]).open = false; break;
-  case "workflow run": s.checks.push({ id: 100 + s.checks.length, sha: git("rev-parse", opt("--ref")), conclusion: s.conclusion }); break;
   case "pr merge": {
     const pr = s.prs.find((p) => p.number == a[2]), sha = git("rev-parse", pr.branch), tip = git("rev-parse", "nq/main");
     if (a.includes("--admin") || opt("--match-head-commit") !== sha || !passed(sha)) die("the base branch policy prohibits the merge");
@@ -97,15 +98,15 @@ switch (a.slice(0, 2).join(" ")) {
   case "release view": if (!s.releases.includes(a[2])) die("release not found"); break;
   case "release create": s.releases.push(a[2]); break;
   default: {
-    const sha = a[0] === "api" && /commits\/(\w+)\/check-runs/.exec(a[1])?.[1];
+    const sha = a[0] === "api" && /ci\.yml\/runs\?event=pull_request&head_sha=(\w+)/.exec(a[1])?.[1];
     if (!sha) die("unexpected: gh " + a.join(" "));
-    const c = s.checks.filter((c) => c.sha === sha).at(-1);
-    if (c) console.log(c.id + " completed " + c.conclusion);
+    const run = s.runs.filter((run) => run.sha === sha).at(-1);
+    if (run) console.log("completed " + run.conclusion + " https://github.com/o/r/actions/runs/1");
   }
 }
 fs.writeFileSync(file, JSON.stringify(s));
 `;
-type Gh = { prs: { number: number; branch: string; title: string; open: boolean }[]; checks: { id: number; sha: string; conclusion: string }[]; releases: string[]; conclusion: string; mayCreate: boolean; log?: string[] };
+type Gh = { prs: { number: number; branch: string; title: string; open: boolean }[]; runs: { sha: string; conclusion: string }[]; releases: string[]; mayCreate: boolean; log?: string[] };
 const gh = (change: Partial<Gh> = {}): Gh => {
   const file = join(root, "gh.json");
   const state = { ...(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}), ...change };
@@ -123,6 +124,14 @@ const sync = (extra: Record<string, string> = {}) => script("upstream-sync.sh", 
 const publish = () => script("release-pr.sh", ["publish"], {});
 const out = (run: { stdout: string }, name: string) => new RegExp(`^${name}=(.*)$`, "m").exec(run.stdout)?.[1] ?? "";
 const merge = (prepared: { stdout: string }) => script("release-pr.sh", ["merge", out(prepared, "branch"), out(prepared, "version"), out(prepared, "head")], {});
+/** A person's click: approves the CI run (or re-runs it), which then ends as `conclusion`. */
+const ci = (prepared: { stdout: string }, conclusion: string) => gh({ runs: [{ sha: out(prepared, "head"), conclusion }] });
+/** Merges a prepared release: opened by the sync, approved by a person, merged by the next run. */
+const release = (prepared: ReturnType<typeof script>) => {
+  expect(merge(prepared).status).toBe(9);
+  ci(prepared, "success");
+  return ok(merge(prepared));
+};
 const ok = (run: ReturnType<typeof script>) => {
   expect(run.status, run.stdout + run.stderr).toBe(0);
   return run;
@@ -150,8 +159,8 @@ describe("hourly sync", () => {
     expect(git(fork, "rev-parse", "main")).toBe(git(upstream, "rev-parse", "main"));
     expect(forkTags()).toEqual([]);
     expect(git(work, "config", "remote.upstream.tagOpt")).toBe("--no-tags");
-    ok(merge(prepared));
-    expect(gh().log).toContain(`workflow run ci.yml --ref nq-release/v${base}-nq.1`);
+    release(prepared);
+    expect(gh().log?.filter((line) => line.startsWith("pr create"))).toHaveLength(1);
     ok(publish());
     expect(forkTags()).toEqual([`v${base}-nq.1`]);
     expect(git(fork, "rev-parse", `v${base}-nq.1`)).toBe(git(fork, "rev-parse", "nq/main"));
@@ -167,7 +176,7 @@ describe("hourly sync", () => {
   it("merges only upstream's later changes next time, across its version bump, though a squash leaves no merge commit", () => {
     // Both sides change the same line in the first round; a person settles it. The second round must not see it again.
     commit(upstream, "SHARED.md", "one\n");
-    ok(merge(ok(sync())));
+    release(ok(sync()));
     ok(publish());
     git(work, "checkout", "-q", "-B", "patch", "origin/nq/main");
     commit(work, "SHARED.md", "fork's one\n");
@@ -183,7 +192,7 @@ describe("hourly sync", () => {
     commit(upstream, "dist/worker.mjs", "// upstream's build\n");
     const prepared = ok(sync());
     expect(out(prepared, "version")).toBe("9.0.0-nq.1");
-    ok(merge(prepared));
+    release(prepared);
     expect(forkFile("SHARED.md")).toBe("fork's one");
     expect(forkFile("OTHER.md")).toBe("two");
     expect(forkFile("dist/worker.mjs")).not.toContain("upstream's build");
@@ -201,16 +210,18 @@ describe("hourly sync", () => {
     expect(readFileSync(join(work, ".github/upstream-base"), "utf8").trim()).toBe(git(upstream, "rev-parse", "main"));
   }, 120_000);
 
-  it("merges nothing when the check fails, keeps the same commit next hour and gives it one fresh check", () => {
-    gh({ conclusion: "failure" });
+  it("merges nothing while the check waits for a person or has failed, and keeps the same commit next hour", () => {
     const before = git(fork, "rev-parse", "nq/main");
     const prepared = ok(sync());
+    expect(merge(prepared).status).toBe(9);
+    expect(report()).toContain("https://github.com/o/r/pull/40 and click **Approve workflows to run**");
+    ci(prepared, "failure");
     expect(merge(prepared).status).toBe(4);
     expect(report()).toContain("`test` ended as `failure`");
     expect(git(fork, "rev-parse", "nq/main")).toBe(before);
     ok(publish());
     expect(forkTags()).toEqual([]);
-    gh({ conclusion: "success" });
+    ci(prepared, "success");
     const again = ok(sync());
     expect(out(again, "head")).toBe(out(prepared, "head"));
     ok(merge(again));
@@ -218,13 +229,13 @@ describe("hourly sync", () => {
     expect(git(fork, "rev-parse", "nq/main")).not.toBe(before);
   }, 120_000);
 
-  it("says what the owner must do when Actions may not open pull requests (exit 7), and takes one a person opened", () => {
+  it("links to the prepared pull request when Actions may not open it (exit 7), and takes the one a person opened", () => {
     gh({ mayCreate: false });
     const prepared = ok(sync());
     expect(merge(prepared).status).toBe(7);
-    expect(report()).toContain("Allow GitHub Actions to create and approve pull requests");
     expect(report()).toContain(`https://github.com/o/r/compare/nq/main...nq-release/v${base}-nq.1?expand=1`);
     gh({ prs: [{ number: 7, branch: "nq-release/v0.0.1-nq.1", title: "old", open: true }, { number: 8, branch: out(prepared, "branch"), title: "by hand", open: true }] });
+    ci(prepared, "success");
     ok(merge(ok(sync())));
     expect(gh().prs.map((pr) => pr.open)).toEqual([false, false]);
     expect(gh().log).toContain(`pr close 7 --comment Superseded by #8 (\`v${base}-nq.1\`).`);

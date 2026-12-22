@@ -17,8 +17,7 @@ permissions:
   contents: write # the mirror branch, the release branch, the merge, the tag and the release
   issues: write
   pull-requests: write # the release pull request
-  actions: write # start ci.yml on the release branch
-  checks: read # wait for its result
+  actions: read # wait for its test run
 
 concurrency:
   group: upstream-sync

@@ -2,16 +2,18 @@
 # Takes the release branch scripts/upstream-sync.sh pushed into the protected nq/main, and publishes it.
 #
 #   release-pr.sh merge <branch> <version> <sha>
-#     Opens a pull request for the branch (or takes the open one), gets a real `test` check on exactly <sha>, and
-#     squash-merges once it passed. A pull request opened with GITHUB_TOKEN starts no workflow, so when nothing has
-#     checked <sha> yet this dispatches ci.yml on the branch. Branch protection applies in full: no --admin, no bypass.
+#     Opens a pull request for the branch (or takes the open one), waits for that pull request's own `test` run on
+#     exactly <sha>, and squash-merges once it passed. Branch protection applies in full: no --admin, no bypass.
+#     GitHub wants a person in this: it holds the CI run of a pull request opened with GITHUB_TOKEN until someone
+#     approves it, and a dispatched run of ci.yml doesn't count for a required check. So this stops with a report that
+#     names the click it needs, and the next run goes on from there.
 #   release-pr.sh publish
 #     When the fork branch's tip is a release (`nq-release: v<version>`) without its tag or GitHub release, makes them.
 #     So a release that a person merged, or a run that died after the merge, is finished by the next run. It pushes
 #     that one fork tag and never another.
 #
 # Exit codes: 0 done, 4 the check failed, 5 the merge was refused, 7 the token may not open pull requests,
-# 8 the check didn't finish in time. On those it writes a Markdown report to $SYNC_REPORT for the issue.
+# 8 the check didn't start or finish in time, 9 the check waits for a person's approval. On those it writes a Markdown report to $SYNC_REPORT for the issue.
 # Env: GH_TOKEN and GH_REPO (for gh), FORK_REMOTE (origin), FORK_BRANCH (nq/main), VERSION_SUFFIX (nq), SYNC_REPORT,
 #      RUN_URL, UPSTREAM (upstream's commit, for the texts), POLL_SECONDS (15), CHECK_TIMEOUT (1500 seconds).
 set -euo pipefail
@@ -38,10 +40,11 @@ fail() { # code kind message
 }
 is_version() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+-${SUFFIX}\.[0-9]+$ ]]; }
 
-# The newest `test` check on a commit as "<id> <status> <conclusion>", from GitHub Actions only; empty when none.
-latest_check() {
-  gh api "repos/$GH_REPO/commits/$1/check-runs?check_name=test&per_page=100" \
-    --jq '[.check_runs[] | select(.app.slug == "github-actions")] | max_by(.id) // empty | "\(.id) \(.status) \(.conclusion)"'
+# The newest CI run (its one job is `test`) that counts for a pull request on a commit, as "<status> <conclusion> <url>";
+# empty when there is none. Dispatched runs are left out, as GitHub leaves them out of required checks.
+latest_run() {
+  gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?event=pull_request&head_sha=$1&per_page=1" \
+    --jq '.workflow_runs[] | "\(.status) \(.conclusion // "none") \(.html_url)"'
 }
 
 merge() { # branch version sha
@@ -61,9 +64,7 @@ Opened by the hourly sync, which merges it once \`test\` has passed on \`$sha\`,
       if [[ $created == *"not permitted to create"* ]]; then
         fail 7 pr-not-permitted "\`v$version\` is ready on \`$branch\`, but this repository doesn't let GitHub Actions open pull requests.
 
-Once, to let every later run do it: [Settings → Actions → General]($SERVER/$GH_REPO/settings/actions) → Workflow permissions → tick **Allow GitHub Actions to create and approve pull requests** → Save.
-
-Or, for this release only: [open the pull request]($SERVER/$GH_REPO/compare/$BRANCH...$branch?expand=1) titled \`$title\`. The next hourly run checks, merges, tags and releases it."
+To release it, [open the pull request]($SERVER/$GH_REPO/compare/$BRANCH...$branch?expand=1), titled \`$title\`. Its \`test\` check starts by itself, and the next hourly run merges, tags and releases it."
       fi
       fail 5 pr "Opening the pull request for \`$branch\` failed: $created"
     fi
@@ -77,27 +78,27 @@ Or, for this release only: [open the pull request]($SERVER/$GH_REPO/compare/$BRA
     gh pr close "$number" --comment "Superseded by #$pr (\`v$version\`)."
   done <<<"$prs"
 
-  # Get the check. A failure from an earlier run gets one fresh try; one from this run is final.
-  local check id status conclusion ignore=0 deadline=$((SECONDS + TIMEOUT))
-  read -r id status conclusion <<<"$(latest_check "$sha")" || true
-  if [[ -z ${id:-} || ( $status == completed && $conclusion != success ) ]]; then
-    ignore=${id:-0}
-    echo "No passing \`test\` on $sha yet: dispatching ci.yml on $branch"
-    gh workflow run ci.yml --ref "$branch"
-  fi
+  local status conclusion url deadline=$((SECONDS + TIMEOUT))
   while :; do
-    check=$(latest_check "$sha")
-    read -r id status conclusion <<<"$check" || true
-    if [[ -n ${id:-} && $id -gt $ignore && $status == completed ]]; then break; fi
+    read -r status conclusion url <<<"$(latest_run "$sha")" || true
+    [[ ${status:-} == completed ]] && break
+    if [[ -z ${status:-} ]] && (( SECONDS >= deadline - TIMEOUT + TIMEOUT / 10 )); then
+      fail 8 check-missing "No \`test\` run started for #$pr. Close and reopen $SERVER/$GH_REPO/pull/$pr to start one; the next run goes on from there."
+    fi
     if (( SECONDS >= deadline )); then
       fail 8 check-timeout "\`test\` didn't finish on \`$sha\` (#$pr) within $((TIMEOUT / 60)) minutes. Nothing was merged; the next run tries again."
     fi
     sleep "$POLL"
   done
-  if [[ $conclusion != success ]]; then
-    fail 4 checks "\`test\` ended as \`$conclusion\` on \`$sha\` ($SERVER/$GH_REPO/pull/$pr/checks). Nothing was merged."
+  if [[ $conclusion == action_required ]]; then
+    fail 9 check-approval "\`v$version\` is ready in #$pr, but GitHub holds the checks of a pull request that Actions opened until a person approves them.
+
+To release it, open $SERVER/$GH_REPO/pull/$pr and click **Approve workflows to run**. The next hourly run merges, tags and releases it."
   fi
-  echo "test passed on $sha (check run $id)"
+  if [[ $conclusion != success ]]; then
+    fail 4 checks "\`test\` ended as \`$conclusion\` on \`$sha\` (#$pr, $url). Nothing was merged. If it was a flake, re-run it there; the next run goes on from its result."
+  fi
+  echo "test passed on $sha ($url)"
 
   # GitHub works out whether a pull request can merge in the background, so the first tries may come too early.
   local try log
