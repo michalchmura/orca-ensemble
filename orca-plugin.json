@@ -4,7 +4,7 @@
   "execution": "trusted-worker",
   "id": "ensemble",
   "name": "[MC] Ensemble",
-  "version": "0.5.31",
+  "version": "0.5.31-nq.1",
   "description": "Run a request with a team of agents: a lead that does intake, a shared task board, plan approval, messages and file claims (team mode); splits the work across isolated members (delegation mode); or hands work between members peer-to-peer until they report back (swarm mode). Each role runs on its own agent CLI and model. Live data-flow dashboard, visual team editor, presets, and @team in any new agent.",
   "author": {
     "name": "DueGin"
