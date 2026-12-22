@@ -56,14 +56,22 @@ publishes it. Both work with the default `GITHUB_TOKEN`, without a bypass.
    `nq-release: v<upstream version>-nq.<n>` with the version in `package.json`, `package-lock.json` and
    `orca-plugin.json`, the brand and a fresh `dist/`, and pushes it to `nq-release/v<version>`. `-nq.<n>` is a semver
    prerelease, so it never collides with an upstream version.
-6. Dispatches `ci.yml` on that branch, which puts a real `test` check on its commit (GitHub starts no workflow for a
-   pull request opened with `GITHUB_TOKEN`), and opens a pull request for it, or takes the one that is open. It
-   squash-merges only that commit, and only once `test` passed.
+6. Opens a pull request for that branch, or takes the one that is open, and waits for its `test` run. It squash-merges
+   only that commit, and only once `test` passed.
 7. Tags the merged commit and publishes the GitHub release.
 
-**One setting.** Step 6 needs Settings → Actions → General → Workflow permissions → **Allow GitHub Actions to create and
-approve pull requests**. While it is off, the sync stops there and its issue links to the prepared branch: open the
-pull request yourself, and the next run does the rest.
+**Each release needs one click.** GitHub wants a person between `GITHUB_TOKEN` and a required check, and the sync doesn't
+work around that. It stops, and its issue links to the click; the next run does the rest:
+
+- Actions may not open pull requests here (Settings → Actions → General → Workflow permissions), so open the prepared
+  one yourself. Its `test` run starts at once.
+- If you allow that setting, the sync opens the pull request, but GitHub holds its `test` run until someone clicks
+  **Approve workflows to run**.
+
+Dispatching `ci.yml` on the branch is no way out: GitHub
+[doesn't count](https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks)
+a dispatched run for a required check. Releases without a click need a token of the owner's or a GitHub App to open the
+pull request.
 
 **Tags.** Upstream's tags never reach the fork. Without a ref, Orca's installer takes the newest *stable* tag whenever
 the repository has one, and looks at prereleases such as `v0.5.28-nq.1` only when it has none. So any upstream tag on
