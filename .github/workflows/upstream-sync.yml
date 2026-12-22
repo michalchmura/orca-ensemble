@@ -1,6 +1,6 @@
-# Hourly: fast-forward main to DueGin/orca-ensemble's main, rebase nq/main onto it, test, and release
-# v<upstream version>-nq.<n>. A conflict or a failed check opens (or updates) an issue labelled upstream-sync
-# instead of pushing. See docs/fork.md.
+# Hourly: fast-forward main to DueGin/orca-ensemble's main, merge it into nq/main's code, test, and release
+# v<upstream version>-nq.<n> through a pull request that is merged only after its `test` check passed. A conflict, a
+# failed check or a refusal opens (or updates) an issue labelled upstream-sync. See docs/fork.md.
 name: Upstream sync
 
 on:
@@ -14,8 +14,11 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: write # the mirror branch, the release branch, the merge, the tag and the release
   issues: write
+  pull-requests: write # the release pull request
+  actions: write # start ci.yml on the release branch
+  checks: read # wait for its result
 
 concurrency:
   group: upstream-sync
@@ -24,16 +27,18 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-latest
+    timeout-minutes: 50
+    env:
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      SYNC_REPORT: ${{ github.workspace }}/../sync-report.md
     steps:
       - uses: actions/checkout@v4
         with:
           ref: nq/main
-          # Full history for the rebase. This fetches only this repository's tags; the script never fetches or
-          # pushes upstream's (an upstream vX.Y.Z would outrank the fork's vX.Y.Z-nq.n for an unpinned install).
+          # Full history for the merge. This fetches only this repository's tags; the scripts never fetch or push
+          # upstream's (an upstream vX.Y.Z would outrank the fork's vX.Y.Z-nq.n for an unpinned install).
           fetch-depth: 0
-          # Rebased commits carry .github/workflows files; GITHUB_TOKEN may not push those. SYNC_TOKEN, a token with
-          # contents and workflows write on this repository, lets it; without it the push step reports why.
-          token: ${{ secrets.SYNC_TOKEN || github.token }}
       # Node 24 ships npm 11, which wrote package-lock.json; npm 10 rejects it (vite's optional esbuild peer).
       - uses: actions/setup-node@v4
         with:
@@ -42,23 +47,34 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-      - name: Sync, test and release
+      # First, so a release that was merged but not tagged (by a person, or by a run that died) counts below.
+      - name: Publish a merged release
+        id: publish
+        if: ${{ !inputs.dry_run }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-pr.sh publish
+      - name: Sync, test and prepare the release
         id: sync
         env:
           DRY_RUN: ${{ inputs.dry_run && '1' || '0' }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          SYNC_REPORT: ${{ runner.temp }}/sync-report.md
         run: scripts/upstream-sync.sh
-      - name: GitHub release
-        if: steps.sync.outputs.version && !inputs.dry_run
+      - name: Release pull request, merged after its test check
+        id: merge
+        if: steps.sync.outputs.branch && !inputs.dry_run
         env:
           GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ steps.sync.outputs.version }}
           UPSTREAM: ${{ steps.sync.outputs.upstream }}
-        run: |
-          notes="Fork build of DueGin/orca-ensemble at upstream \`$UPSTREAM\`, with this fork's patches on top (rebased: ${{ steps.sync.outputs.rebased }})."
-          notes="$notes"$'\n\n'"Install: \`orca plugin install https://github.com/${{ github.repository }}#v$VERSION\`"
-          gh release create "v$VERSION" --verify-tag --title "v$VERSION" --notes "$notes"
+          BRANCH: ${{ steps.sync.outputs.branch }}
+          VERSION: ${{ steps.sync.outputs.version }}
+          HEAD_SHA: ${{ steps.sync.outputs.head }}
+        run: scripts/release-pr.sh merge "$BRANCH" "$VERSION" "$HEAD_SHA"
+      - name: Tag and release
+        id: release
+        if: steps.sync.outputs.branch && !inputs.dry_run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: scripts/release-pr.sh publish
       - name: Close resolved sync issues
         if: success() && !inputs.dry_run
         env:
@@ -71,16 +87,17 @@ jobs:
         if: failure() && !inputs.dry_run
         env:
           GH_TOKEN: ${{ github.token }}
-          RESULT: ${{ steps.sync.outputs.result }}
+          RESULT: ${{ steps.publish.outputs.result || steps.sync.outputs.result || steps.merge.outputs.result || steps.release.outputs.result }}
           UPSTREAM: ${{ steps.sync.outputs.upstream }}
-          REPORT: ${{ runner.temp }}/sync-report.md
         run: |
-          [ -s "$REPORT" ] || echo "The upstream sync failed before it wrote a report: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" > "$REPORT"
-          gh label create upstream-sync --color D93F0B --description "Hourly upstream sync needs a person" 2>/dev/null || true
+          [ -s "$SYNC_REPORT" ] || echo "The upstream sync failed before it wrote a report: $RUN_URL" > "$SYNC_REPORT"
+          # --force: create it, or update it when it is there already.
+          gh label create upstream-sync --force --color D93F0B --description "Hourly upstream sync needs a person"
           title="Upstream sync: ${RESULT:-failed} at ${UPSTREAM:0:12}"
           existing=$(gh issue list --label upstream-sync --state open --json number,title --jq ".[] | select(.title == \"$title\") | .number" | head -1)
           if [ -n "$existing" ]; then
-            gh issue comment "$existing" --body-file "$REPORT"
+            # The text names the latest run; a comment every hour would only be noise.
+            gh issue edit "$existing" --body-file "$SYNC_REPORT"
           else
-            gh issue create --title "$title" --label upstream-sync --body-file "$REPORT"
+            gh issue create --title "$title" --label upstream-sync --body-file "$SYNC_REPORT"
           fi

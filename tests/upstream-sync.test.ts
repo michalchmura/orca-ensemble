@@ -1,15 +1,21 @@
-// scripts/upstream-sync.sh never brings upstream's tags into the fork: an upstream vX.Y.Z outranks the fork's
-// vX.Y.Z-nq.n, so an unpinned `orca plugin install` of the fork would pick upstream's code. Runs the real script on
-// throwaway repositories: an "upstream" and a bare "fork" seeded with this checkout's files.
+// The hourly sync: scripts/upstream-sync.sh prepares a release on a branch and scripts/release-pr.sh takes it through a
+// pull request, the `test` check, the merge and the tag; neither pushes to the protected nq/main.
+// Nor do they bring upstream's tags into the fork: an upstream vX.Y.Z outranks the fork's
+// vX.Y.Z-nq.n, so an unpinned `orca plugin install` of the fork would pick upstream's code. Runs the real scripts on
+// throwaway repositories: an "upstream" and a bare "fork" seeded with this checkout's files, whose nq/main refuses
+// pushes as GitHub's does, and a stand-in for gh.
 import { execFileSync, spawnSync } from "node:child_process";
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
 const repo = resolve(__dirname, "..");
+// The sync runs this suite as its own check, so its settings are in the environment then: drop them, or a dry run
+// (DRY_RUN=1) would make the scripts under test push nothing either.
+const SETTINGS = ["DRY_RUN", "MERGE_ONLY", "UPSTREAM_URL", "FORK_REMOTE", "FORK_BRANCH", "MIRROR_BRANCH", "VERSION_SUFFIX", "CHECK_CMD", "SYNC_REPORT", "RUN_URL", "GITHUB_SERVER_URL"];
 const env = {
-  ...process.env,
+  ...Object.fromEntries(Object.entries(process.env).filter(([name]) => !SETTINGS.includes(name))),
   GIT_AUTHOR_NAME: "t",
   GIT_AUTHOR_EMAIL: "t@example.com",
   GIT_COMMITTER_NAME: "t",
@@ -51,40 +57,187 @@ beforeEach(() => {
   git(upstream, "tag", "-a", "v0.5.28", "-m", "v0.5.28");
   git(upstream, "tag", "v0.6.0-beta.1");
   symlinkSync(join(repo, "node_modules"), join(work, "node_modules"));
+  // nq/main is protected: only the stand-in gh's merge moves it (update-ref in the bare repository, no hook).
+  writeFileSync(join(fork, "hooks", "update"), '#!/bin/sh\n[ "$1" != refs/heads/nq/main ] || { echo "GH006: Protected branch update failed" >&2; exit 1; }\n', { mode: 0o755 });
+  mkdirSync(join(root, "bin"));
+  writeFileSync(join(root, "bin", "gh"), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
+  gh({ prs: [], checks: [], releases: [], conclusion: "success", mayCreate: true });
 });
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
-const sync = (extra: Record<string, string> = {}) =>
-  spawnSync("bash", [join(work, "scripts", "upstream-sync.sh")], {
+// Just enough of gh: pull requests, check runs, ci.yml dispatches and releases, kept in gh.json next to the
+// repositories. --jq programs are not run; it prints what they would. merge refuses an unchecked commit, as GitHub does.
+const FAKE_GH = String.raw`
+const fs = require("fs"), path = require("path"), { execFileSync } = require("child_process");
+const root = path.dirname(__dirname), file = path.join(root, "gh.json"), fork = path.join(root, "fork.git");
+const s = JSON.parse(fs.readFileSync(file, "utf8")), a = process.argv.slice(2);
+const opt = (name) => a[a.indexOf(name) + 1];
+const git = (...args) => execFileSync("git", args, { cwd: fork, encoding: "utf8" }).trim();
+const die = (text) => { fs.writeFileSync(file, JSON.stringify(s)); console.error(text); process.exit(1); };
+(s.log ??= []).push(a.join(" "));
+const passed = (sha) => s.checks.filter((c) => c.sha === sha).at(-1)?.conclusion === "success";
+switch (a.slice(0, 2).join(" ")) {
+  case "pr list": for (const p of s.prs) if (p.open) console.log(p.number + " " + p.branch); break;
+  case "pr create":
+    if (!s.mayCreate) die("pull request create failed: GraphQL: GitHub Actions is not permitted to create or approve pull requests (createPullRequest)");
+    s.prs.push({ number: 40 + s.prs.length, branch: opt("--head"), title: opt("--title"), open: true });
+    console.log("https://github.com/o/r/pull/" + s.prs.at(-1).number);
+    break;
+  case "pr close": s.prs.find((p) => p.number == a[2]).open = false; break;
+  case "workflow run": s.checks.push({ id: 100 + s.checks.length, sha: git("rev-parse", opt("--ref")), conclusion: s.conclusion }); break;
+  case "pr merge": {
+    const pr = s.prs.find((p) => p.number == a[2]), sha = git("rev-parse", pr.branch), tip = git("rev-parse", "nq/main");
+    if (a.includes("--admin") || opt("--match-head-commit") !== sha || !passed(sha)) die("the base branch policy prohibits the merge");
+    if (git("rev-parse", sha + "^") !== tip) die("the head branch is not up to date with the base branch");
+    git("update-ref", "refs/heads/nq/main", git("-c", "user.name=gh", "-c", "user.email=gh@example.com", "commit-tree", sha + "^{tree}", "-p", tip, "-m", opt("--subject")));
+    git("update-ref", "-d", "refs/heads/" + pr.branch);
+    pr.open = false;
+    break;
+  }
+  case "release view": if (!s.releases.includes(a[2])) die("release not found"); break;
+  case "release create": s.releases.push(a[2]); break;
+  default: {
+    const sha = a[0] === "api" && /commits\/(\w+)\/check-runs/.exec(a[1])?.[1];
+    if (!sha) die("unexpected: gh " + a.join(" "));
+    const c = s.checks.filter((c) => c.sha === sha).at(-1);
+    if (c) console.log(c.id + " completed " + c.conclusion);
+  }
+}
+fs.writeFileSync(file, JSON.stringify(s));
+`;
+type Gh = { prs: { number: number; branch: string; title: string; open: boolean }[]; checks: { id: number; sha: string; conclusion: string }[]; releases: string[]; conclusion: string; mayCreate: boolean; log?: string[] };
+const gh = (change: Partial<Gh> = {}): Gh => {
+  const file = join(root, "gh.json");
+  const state = { ...(existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {}), ...change };
+  writeFileSync(file, JSON.stringify(state));
+  return state;
+};
+
+const script = (name: string, args: string[], extra: Record<string, string>) =>
+  spawnSync("bash", [join(work, "scripts", name), ...args], {
     cwd: work,
-    env: { ...env, UPSTREAM_URL: upstream, CHECK_CMD: "true", SYNC_REPORT: join(root, "report.md"), ...extra },
+    env: { ...env, PATH: `${join(root, "bin")}:${process.env.PATH}`, GH_REPO: "o/r", POLL_SECONDS: "0", CHECK_TIMEOUT: "20", UPSTREAM_URL: upstream, CHECK_CMD: "true", SYNC_REPORT: join(root, "report.md"), ...extra },
     encoding: "utf8",
   });
+const sync = (extra: Record<string, string> = {}) => script("upstream-sync.sh", [], extra);
+const publish = () => script("release-pr.sh", ["publish"], {});
+const out = (run: { stdout: string }, name: string) => new RegExp(`^${name}=(.*)$`, "m").exec(run.stdout)?.[1] ?? "";
+const merge = (prepared: { stdout: string }) => script("release-pr.sh", ["merge", out(prepared, "branch"), out(prepared, "version"), out(prepared, "head")], {});
+const ok = (run: ReturnType<typeof script>) => {
+  expect(run.status, run.stdout + run.stderr).toBe(0);
+  return run;
+};
 const forkTags = () => git(fork, "tag", "--list").split("\n").filter(Boolean).sort();
+const forkFile = (file: string) => git(fork, "show", `nq/main:${file}`);
+const report = () => readFileSync(join(root, "report.md"), "utf8");
+const commit = (dir: string, file: string, text: string) => {
+  writeFileSync(join(dir, file), text);
+  git(dir, "add", file);
+  git(dir, "commit", "-q", "-m", `change ${file}`);
+};
+const base = JSON.parse(readFileSync(join(repo, "package.json"), "utf8")).version.split("-")[0];
 
-describe("upstream-sync.sh", () => {
-  it("releases v<upstream>-nq.1 and pushes no upstream tag, even from a clone that has them and follows tags", () => {
+describe("hourly sync", () => {
+  it("releases v<upstream>-nq.1 through a checked pull request and pushes no upstream tag, even from a clone that has them and follows tags", () => {
     // A developer's clone: an upstream remote that fetches tags, upstream's tags already local, push.followTags on.
     git(work, "remote", "add", "upstream", upstream);
     git(work, "fetch", "-q", "--tags", "upstream");
     git(work, "config", "push.followTags", "true");
-    const run = sync();
-    expect(run.status, run.stdout + run.stderr).toBe(0);
-    const pkg = JSON.parse(readFileSync(join(repo, "package.json"), "utf8"));
-    const release = `v${pkg.version.split("-")[0]}-nq.1`;
-    expect(run.stdout).toContain(`released=${release}`);
-    expect(forkTags()).toEqual([release]);
+    const before = git(fork, "rev-parse", "nq/main");
+    const prepared = ok(sync());
+    expect(out(prepared, "branch")).toBe(`nq-release/v${base}-nq.1`);
+    expect(git(fork, "rev-parse", "nq/main")).toBe(before);
+    expect(git(fork, "rev-parse", "main")).toBe(git(upstream, "rev-parse", "main"));
+    expect(forkTags()).toEqual([]);
     expect(git(work, "config", "remote.upstream.tagOpt")).toBe("--no-tags");
-    // The release sits on upstream's commit: the rebase happened, only the tag didn't come along.
-    expect(git(fork, "merge-base", "--is-ancestor", git(upstream, "rev-parse", "main"), "refs/heads/nq/main")).toBe("");
+    ok(merge(prepared));
+    expect(gh().log).toContain(`workflow run ci.yml --ref nq-release/v${base}-nq.1`);
+    ok(publish());
+    expect(forkTags()).toEqual([`v${base}-nq.1`]);
+    expect(git(fork, "rev-parse", `v${base}-nq.1`)).toBe(git(fork, "rev-parse", "nq/main"));
+    expect(gh().releases).toEqual([`v${base}-nq.1`]);
+    expect(forkFile("UPSTREAM.md")).toBe("upstream change");
+    expect(forkFile("FORK.md")).toBe("fork patch");
+    expect(forkFile(".github/upstream-base")).toBe(git(upstream, "rev-parse", "main"));
+    // Done: the next hour finds nothing to do.
+    ok(publish());
+    expect(out(ok(sync()), "released")).toBe("none");
   }, 120_000);
 
-  it("adds the upstream remote with --no-tags and fetches none of upstream's tags", () => {
-    const run = sync({ DRY_RUN: "1" });
-    expect(run.status, run.stdout + run.stderr).toBe(0);
-    expect(run.stdout).toMatch(/dry run: git push origin refs\/tags\/v[\d.]+-nq\.1/);
-    expect(git(work, "tag", "--list", "v0.5.2*", "v0.6*").split("\n").filter((t) => t && !t.includes("-nq."))).toEqual([]);
+  it("merges only upstream's later changes next time, across its version bump, though a squash leaves no merge commit", () => {
+    // Both sides change the same line in the first round; a person settles it. The second round must not see it again.
+    commit(upstream, "SHARED.md", "one\n");
+    ok(merge(ok(sync())));
+    ok(publish());
+    git(work, "checkout", "-q", "-B", "patch", "origin/nq/main");
+    commit(work, "SHARED.md", "fork's one\n");
+    git(fork, "fetch", "-q", work, "patch");
+    git(fork, "update-ref", "refs/heads/nq/main", git(work, "rev-parse", "patch"));
+    commit(upstream, "OTHER.md", "two\n");
+    for (const file of ["package.json", "orca-plugin.json", "package-lock.json"]) {
+      const json = JSON.parse(readFileSync(join(upstream, file), "utf8"));
+      json.version = "9.0.0";
+      if (json.packages) json.packages[""].version = "9.0.0";
+      commit(upstream, file, JSON.stringify(json, null, 2) + "\n");
+    }
+    commit(upstream, "dist/worker.mjs", "// upstream's build\n");
+    const prepared = ok(sync());
+    expect(out(prepared, "version")).toBe("9.0.0-nq.1");
+    ok(merge(prepared));
+    expect(forkFile("SHARED.md")).toBe("fork's one");
+    expect(forkFile("OTHER.md")).toBe("two");
+    expect(forkFile("dist/worker.mjs")).not.toContain("upstream's build");
+  }, 120_000);
+
+  it("reports a conflict (exit 3) and pushes nothing; MERGE_ONLY=1 leaves it to be resolved", () => {
+    commit(upstream, "FORK.md", "upstream's\n");
+    const run = sync();
+    expect(run.status, run.stdout + run.stderr).toBe(3);
+    expect(report()).toContain("- `FORK.md`");
+    expect(git(fork, "branch", "--list", "nq-release/*")).toBe("");
+    ok(sync({ MERGE_ONLY: "1" }));
+    expect(git(work, "rev-parse", "--abbrev-ref", "HEAD")).toBe("upstream-merge");
+    expect(readFileSync(join(work, "FORK.md"), "utf8")).toContain("<<<<<<<");
+    expect(readFileSync(join(work, ".github/upstream-base"), "utf8").trim()).toBe(git(upstream, "rev-parse", "main"));
+  }, 120_000);
+
+  it("merges nothing when the check fails, keeps the same commit next hour and gives it one fresh check", () => {
+    gh({ conclusion: "failure" });
+    const before = git(fork, "rev-parse", "nq/main");
+    const prepared = ok(sync());
+    expect(merge(prepared).status).toBe(4);
+    expect(report()).toContain("`test` ended as `failure`");
+    expect(git(fork, "rev-parse", "nq/main")).toBe(before);
+    ok(publish());
     expect(forkTags()).toEqual([]);
+    gh({ conclusion: "success" });
+    const again = ok(sync());
+    expect(out(again, "head")).toBe(out(prepared, "head"));
+    ok(merge(again));
+    expect(gh().prs).toHaveLength(1);
+    expect(git(fork, "rev-parse", "nq/main")).not.toBe(before);
+  }, 120_000);
+
+  it("says what the owner must do when Actions may not open pull requests (exit 7), and takes one a person opened", () => {
+    gh({ mayCreate: false });
+    const prepared = ok(sync());
+    expect(merge(prepared).status).toBe(7);
+    expect(report()).toContain("Allow GitHub Actions to create and approve pull requests");
+    expect(report()).toContain(`https://github.com/o/r/compare/nq/main...nq-release/v${base}-nq.1?expand=1`);
+    gh({ prs: [{ number: 7, branch: "nq-release/v0.0.1-nq.1", title: "old", open: true }, { number: 8, branch: out(prepared, "branch"), title: "by hand", open: true }] });
+    ok(merge(ok(sync())));
+    expect(gh().prs.map((pr) => pr.open)).toEqual([false, false]);
+    expect(gh().log).toContain(`pr close 7 --comment Superseded by #8 (\`v${base}-nq.1\`).`);
+    ok(publish());
+    expect(forkTags()).toEqual([`v${base}-nq.1`]);
+  }, 120_000);
+
+  it("adds the upstream remote with --no-tags, fetches none of upstream's tags, and a dry run pushes nothing", () => {
+    const run = ok(sync({ DRY_RUN: "1" }));
+    expect(run.stdout).toMatch(/dry run: git push .*HEAD:refs\/heads\/nq-release\/v[\d.]+-nq\.1/);
+    expect(git(work, "tag", "--list")).toBe("");
+    expect(forkTags()).toEqual([]);
+    expect(git(fork, "branch", "--list", "nq-release/*")).toBe("");
   }, 120_000);
 
   it("stops (exit 6) on any non-fork stable tag, whatever its version: Orca's installer prefers it to every prerelease", () => {
@@ -94,9 +247,8 @@ describe("upstream-sync.sh", () => {
     const run = sync();
     expect(run.status, run.stdout + run.stderr).toBe(6);
     expect(run.stdout).toContain("result=tags");
-    const report = readFileSync(join(root, "report.md"), "utf8");
-    expect(report).toContain("`git push origin :refs/tags/v0.5.28`");
-    expect(report).toContain("`git push origin :refs/tags/v0.5.27`");
+    expect(report()).toContain("`git push origin :refs/tags/v0.5.28`");
+    expect(report()).toContain("`git push origin :refs/tags/v0.5.27`");
     expect(git(fork, "rev-parse", "refs/heads/nq/main")).toBe(before);
     expect(git(fork, "rev-parse", "refs/heads/main")).not.toBe(git(upstream, "rev-parse", "main"));
   }, 120_000);
@@ -107,14 +259,13 @@ describe("upstream-sync.sh", () => {
     git(upstream, "push", "-q", fork, "refs/tags/v0.6.0-beta.1");
     let run = sync();
     expect(run.status, run.stdout + run.stderr).toBe(6);
-    const report = readFileSync(join(root, "report.md"), "utf8");
-    expect(report).toContain("`v0.6.0-beta.1`");
-    expect(report).not.toContain("v0.5.0-beta.1");
+    expect(report()).toContain("`v0.6.0-beta.1`");
+    expect(report()).not.toContain("v0.5.0-beta.1");
     // No fork release yet: a stable upstream tag still outranks the first one.
     for (const tag of ["v0.5.28-nq.1", "v0.5.0-beta.1", "v0.6.0-beta.1"]) git(fork, "tag", "-d", tag);
     git(upstream, "push", "-q", fork, "refs/tags/v0.5.27");
     run = sync({ DRY_RUN: "1" });
     expect(run.status, run.stdout + run.stderr).toBe(6);
-    expect(readFileSync(join(root, "report.md"), "utf8")).toContain("`v0.5.27`");
+    expect(report()).toContain("`v0.5.27`");
   }, 120_000);
 });

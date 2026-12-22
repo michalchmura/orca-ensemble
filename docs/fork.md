@@ -9,11 +9,13 @@ upstream, chiefly for remote hosts ([docs/remote-hosts.md](remote-hosts.md), ups
 | Branch | What it is |
 | --- | --- |
 | `main` | An exact mirror of upstream's `main`. Only the sync moves it, and only by fast-forward. Never commit to it. |
-| `nq/main` | The fork: upstream `main` plus this fork's patches, rebased on every upstream change. The default branch. |
+| `nq/main` | The fork: upstream's code plus this fork's patches. The default branch, protected: a pull request and the `test` check. |
+| `nq-release/v…` | The next release, one commit on `nq/main`, made by the sync. |
 | feature branches | Work; each lands in `nq/main` through a pull request in this fork. |
 
-`nq/main` is rewritten by every rebase. Base new work on the current `nq/main`, and rebase open branches onto it after
-a sync (`git fetch && git rebase origin/nq/main`).
+The sync never rewrites `nq/main`: each upstream change arrives as part of a squashed release commit. So git's own
+merge base with upstream stays old, and `.github/upstream-base` names the last upstream commit merged. Don't merge
+upstream with a plain `git merge`; see [Resolving a conflict](#resolving-a-conflict).
 
 ## Install
 
@@ -25,10 +27,8 @@ or a release tag, such as `#v0.5.28-nq.1`. The manifest id stays `ensemble`; Orc
 so the fork installs as `michalchmura.ensemble`, next to upstream's (publisher `DueGin`; `orca plugin list` shows its key), not over it. Uninstall the
 upstream one first, or both run.
 
-**Pin the ref.** Without one, `orca plugin install` takes the newest `vX.Y.Z` tag, and this repository also carries
-upstream's tags. A fork release is a semver prerelease (`v0.5.28-nq.1`), which sorts *below* `v0.5.28`, so an unpinned
-install (or an update of a tag install) can land on upstream's `v0.5.28` code. Install with `@v<version>-nq.<n>` or
-`#nq/main`.
+**The ref.** Without one, `orca plugin install` takes the newest release tag; only fork releases are tagged here (see
+Tags below). To follow the branch instead, use `#nq/main`.
 
 ## The name: "[MC] Ensemble"
 
@@ -36,39 +36,49 @@ Everything Orca shows of the plugin says `[MC] Ensemble`: the manifest name, the
 palette entries, the status bar tooltip, notification titles, the mail terminal's tab and the README title (in Chinese,
 `[MC] 智能体团队` / `[MC] 代理團隊`). `scripts/fork-brand.mjs` applies it, idempotently; `--check` only reports.
 
-It is not a commit on top of upstream: a rebase would conflict whenever upstream touched a neighbouring line (each
-upstream release bumps `"version"`, right under `"name"`). The sync runs the script after the rebase instead, and the
-release commit carries the result, so `nq/main` and every release tag are branded. If upstream renames or moves a
+The sync brands upstream's side before it merges, so the brand can't conflict with upstream's edits next to it, and
+brands the result again; `nq/main` and every release tag are branded. If upstream renames or moves a
 place it brands, the script exits 2, the sync opens an `upstream-sync` issue and releases nothing; update `RULES` in the
 script. `tests/fork-brand.test.ts` runs it on this checkout's files, so a pull request that breaks it fails CI.
 
-## Hourly sync (`.github/workflows/upstream-sync.yml`, `scripts/upstream-sync.sh`)
+## Hourly sync (`.github/workflows/upstream-sync.yml`)
 
-1. Fast-forwards `main` to upstream `main`. If `main` has commits upstream does not, it stops and opens an issue.
-2. When upstream moved, rebases `nq/main` onto it. Merge commits are flattened, commits upstream already has are
-   skipped, and earlier fork release commits (`nq-release: …`) are dropped. `dist/` is build output: conflicts in it
-   take the base's side, and the release step rebuilds it.
-3. Brands the tree (`scripts/fork-brand.mjs`, above), then runs `npm ci`, `npm run typecheck`, `npm test` and
+`scripts/upstream-sync.sh` prepares a release; `scripts/release-pr.sh` gets it into the protected `nq/main` and
+publishes it. Both work with the default `GITHUB_TOKEN`, without a bypass.
+
+1. Publishes `nq/main`'s tip if it is a release that has no tag or GitHub release yet.
+2. Fast-forwards `main` to upstream `main`. If `main` has commits upstream does not, it stops and opens an issue.
+3. When upstream moved, merges what changed since `.github/upstream-base` into `nq/main`'s code. The brand, the version
+   and `dist/` are made equal on both sides first, so they never conflict.
+4. Brands the tree (`scripts/fork-brand.mjs`, above), then runs `npm ci`, `npm run typecheck`, `npm test` and
    `npm run build`.
-4. When `nq/main` has its own commits and its tip is not a release yet (upstream moved, or a pull request was merged),
-   commits `nq-release: v<upstream version>-nq.<n>` with the version in `package.json`, `package-lock.json` and
-   `orca-plugin.json`, the brand and a fresh `dist/`, tags it, pushes `nq/main` with `--force-with-lease` and the tag, and
-   publishes a GitHub release. `-nq.<n>` is a semver prerelease, so it never collides with an upstream version.
+5. When upstream moved or `nq/main`'s tip is not a release (a pull request was merged), commits
+   `nq-release: v<upstream version>-nq.<n>` with the version in `package.json`, `package-lock.json` and
+   `orca-plugin.json`, the brand and a fresh `dist/`, and pushes it to `nq-release/v<version>`. `-nq.<n>` is a semver
+   prerelease, so it never collides with an upstream version.
+6. Opens a pull request for that branch, or takes the one that is open. GitHub starts no workflow for a pull request
+   opened with `GITHUB_TOKEN`, so the sync dispatches `ci.yml` on the branch, which puts a real `test` check on the
+   same commit. It squash-merges only that commit, and only once `test` passed.
+7. Tags the merged commit and publishes the GitHub release.
+
+**One setting.** Step 6 needs Settings → Actions → General → Workflow permissions → **Allow GitHub Actions to create and
+approve pull requests**. While it is off, the sync stops there and its issue links to the prepared branch: open the
+pull request yourself, and the next run does the rest.
 
 **Tags.** Upstream's tags never reach the fork. Without a ref, Orca's installer takes the newest *stable* tag whenever
 the repository has one, and looks at prereleases such as `v0.5.28-nq.1` only when it has none. So any upstream tag on
 the fork, `v0.1.0` as much as `v0.5.28`, makes an unpinned `orca plugin install michalchmura/orca-ensemble` (or
 `orca plugin update`) install upstream's code. The fork therefore carries no upstream tags at all; the 34 it inherited
 (`v0.1.0` to `v0.5.27`, same SHAs as upstream's) were deleted, and are listed in the pull request that removed them.
-The script adds the upstream remote with `--no-tags` (and sets it on an existing one), fetches named refspecs only,
-pushes only the release tag it made (with `push.followTags` off), and stops before step 1 (exit 6, an issue listing
-them) when the fork carries a non-fork stable tag, or a non-fork prerelease at or above its latest release; delete
-those with `git push origin :refs/tags/<tag>`. `tests/upstream-sync.test.ts` runs the script on throwaway repositories
+The scripts add the upstream remote with `--no-tags` (and set it on an existing one), fetch named refspecs only,
+push only the tag of the release they merged (with `push.followTags` off), and stop before step 2 (exit 6, an issue
+listing them) when the fork carries a non-fork stable tag, or a non-fork prerelease at or above its latest release; delete
+those with `git push origin :refs/tags/<tag>`. `tests/upstream-sync.test.ts` runs the scripts on throwaway repositories
 to check this. In a local clone, keep upstream's tags out with `git config remote.upstream.tagOpt --no-tags`, and never
 `git push --tags` to `origin`.
 
-A conflict, a failed check, a refused push or an outranking tag opens an issue labelled `upstream-sync` (or comments on the open one for
-the same upstream commit) and pushes nothing. The next successful run closes those issues.
+A conflict, a failed check, a refusal or an outranking tag opens an issue labelled `upstream-sync` (or updates the open
+one for the same upstream commit) and leaves `nq/main` alone. The next successful run closes those issues.
 
 Run it by hand from Actions → Upstream sync → Run workflow (with **dry run** to only check), or locally:
 
@@ -76,7 +86,12 @@ Run it by hand from Actions → Upstream sync → Run workflow (with **dry run**
 DRY_RUN=1 scripts/upstream-sync.sh
 ```
 
-**Token.** A rebase rewrites commits that touch `.github/workflows/`, and GitHub refuses those pushes from the default
-`GITHUB_TOKEN` unless it has the workflows permission. Add a repository secret `SYNC_TOKEN` (a fine-grained token for
-this repository with Contents and Workflows read/write) so the sync can push; without it, a rebase that has to push is
-reported as a refused push.
+### Resolving a conflict
+
+```sh
+MERGE_ONLY=1 scripts/upstream-sync.sh
+```
+
+leaves the merge, with its conflict markers, on a local branch `upstream-merge`, with `.github/upstream-base` already
+updated. Fix the files, run `npm ci`, `npm run typecheck`, `npm test` and `npm run build`, commit, and merge it into
+`nq/main` through a pull request. The next hourly run releases it.

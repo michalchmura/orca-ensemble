@@ -79,8 +79,8 @@ describe("fork-brand", () => {
 
   it("is run by the upstream sync before the checks, and the release commit stages what it changed", () => {
     const sync = readFileSync(join(repo, "scripts", "upstream-sync.sh"), "utf8");
-    const brandAt = sync.indexOf("node scripts/fork-brand.mjs");
-    expect(brandAt).toBeGreaterThan(sync.indexOf("output rebased"));
+    const brandAt = sync.indexOf("$(node scripts/fork-brand.mjs");
+    expect(brandAt).toBeGreaterThan(sync.indexOf("output merged"));
     expect(brandAt).toBeLessThan(sync.indexOf('bash -c "$CHECK_CMD"'));
     expect(sync).toContain("git add -u\n");
   });

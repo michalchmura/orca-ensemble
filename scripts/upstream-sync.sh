@@ -1,23 +1,24 @@
 #!/usr/bin/env bash
-# Keeps this fork in step with upstream (DueGin/orca-ensemble):
+# Keeps this fork in step with upstream (DueGin/orca-ensemble). nq/main is protected (a pull request plus the `test`
+# check), so this never pushes to it: it prepares the next release as one commit on a release branch, and
+# scripts/release-pr.sh takes that through a pull request, the check, the merge, the tag and the GitHub release.
 #   1. fast-forwards the mirror branch (main) to upstream's main;
-#   2. rebases the fork branch (nq/main) onto it, dropping earlier fork release commits and taking upstream's dist/
-#      (it is rebuilt below);
-#   3. marks the fork as "[MC] Ensemble" (scripts/fork-brand.mjs; the release commit carries it, so no fork commit
-#      patches upstream's lines and the brand can't conflict), then type-checks, tests and builds;
-#   4. when the fork branch has its own commits and its tip is not a fork release yet, commits a release
-#      `v<upstream version>-nq.<n>` (a semver prerelease, so it never collides with an upstream version), tags it and
-#      pushes the branch (with a lease) and the tag.
+#   2. merges upstream's changes since the last merged upstream commit (.github/upstream-base) into the fork branch
+#      (nq/main). The brand, the version and dist/ are made equal on both sides first, so they can't conflict;
+#   3. marks the fork as "[MC] Ensemble" (scripts/fork-brand.mjs), then type-checks, tests and builds;
+#   4. when upstream moved or the fork's tip is not a release yet, commits a release `v<upstream version>-nq.<n>` (a
+#      semver prerelease, so it never collides with an upstream version) and pushes it to `nq-release/v<version>`.
 #   Upstream's tags never reach the fork: an upstream tag vX.Y.Z outranks the fork's vX.Y.Z-nq.n, so an unpinned
 #   `orca plugin install` would pick upstream's code. The upstream remote is set to --no-tags, every fetch names its
-#   refspecs, only the one release tag is ever pushed, and the run stops (exit 6) if the fork already carries a
-#   non-fork stable tag (Orca's installer prefers any stable tag to a prerelease), or a non-fork prerelease at or above
-#   its latest release.
-# Exit codes: 0 done (or nothing to do), 2 the mirror branch has diverged, 3 rebase conflict, 4 checks failed,
-# 5 push refused, 6 the fork carries an upstream tag that outranks its releases. On 2-5 it writes a Markdown report to $SYNC_REPORT (default: sync-report.md) for the issue.
+#   refspecs, this script pushes no tag, and the run stops (exit 6) if the fork already carries a non-fork stable tag
+#   (Orca's installer prefers any stable tag to a prerelease), or a non-fork prerelease at or above its latest release.
+# Exit codes: 0 done (or nothing to do), 2 the mirror branch has diverged, 3 merge conflict, 4 checks failed,
+# 5 push refused, 6 the fork carries an upstream tag that outranks its releases. On 2-6 it writes a Markdown report to
+# $SYNC_REPORT (default: sync-report.md) for the issue.
 #
 # Env: UPSTREAM_URL, FORK_REMOTE (origin), FORK_BRANCH (nq/main), MIRROR_BRANCH (main), VERSION_SUFFIX (nq),
-#      DRY_RUN=1 (no pushes), CHECK_CMD (default: npm ci && npm run typecheck && npm test), SYNC_REPORT.
+#      DRY_RUN=1 (no pushes), CHECK_CMD (default: npm ci && npm run typecheck && npm test), SYNC_REPORT,
+#      MERGE_ONLY=1 (to resolve a conflict by hand: pushes nothing and leaves step 2's merge in the working tree).
 set -euo pipefail
 
 UPSTREAM_URL=${UPSTREAM_URL:-https://github.com/DueGin/orca-ensemble.git}
@@ -29,6 +30,11 @@ DRY=${DRY_RUN:-0}
 CHECK_CMD=${CHECK_CMD:-"npm ci --no-audit --no-fund && npm run typecheck && npm test"}
 REPORT=${SYNC_REPORT:-sync-report.md}
 RELEASE_PREFIX="${SUFFIX}-release:"
+BASE_FILE=.github/upstream-base
+if [[ ${MERGE_ONLY:-0} == 1 ]]; then
+  DRY=1
+  [[ -z $(git status --porcelain --untracked-files=no) ]] || { echo "Commit or drop your changes first." >&2; exit 1; }
+fi
 
 output() {
   echo "$1=$2"
@@ -45,12 +51,32 @@ fail() { # code kind message
   exit "$1"
 }
 
+# Sets the version in the three files that carry it, and their formatting, in the tree at $1.
+set_version() { # root version
+  ROOT="$1" VERSION="$2" node -e '
+    const fs = require("fs"), path = require("path");
+    const version = process.env.VERSION;
+    const edit = (name, change) => {
+      const file = path.join(process.env.ROOT, name);
+      const json = JSON.parse(fs.readFileSync(file, "utf8"));
+      change(json);
+      fs.writeFileSync(file, JSON.stringify(json, null, 2) + "\n");
+    };
+    for (const name of ["package.json", "orca-plugin.json"]) edit(name, (json) => { json.version = version; });
+    edit("package-lock.json", (json) => {
+      json.version = version;
+      if (json.packages && json.packages[""]) json.packages[""].version = version;
+    });
+  '
+}
+version_at() { git show "$1:package.json" | node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version'; }
+
 git remote get-url upstream >/dev/null 2>&1 || git remote add --no-tags upstream "$UPSTREAM_URL"
 git config remote.upstream.tagOpt --no-tags
 git fetch --quiet --no-tags upstream "+refs/heads/main:refs/remotes/upstream/main"
-# The fork's own tags (they number the next release in step 4); upstream's are never fetched.
+# No tags at all: step 4 numbers the next release from the remote's list.
 git fetch --quiet --no-tags "$REMOTE" "+refs/heads/$BRANCH:refs/remotes/$REMOTE/$BRANCH" \
-  "+refs/heads/$MIRROR:refs/remotes/$REMOTE/$MIRROR" "+refs/tags/*:refs/tags/*"
+  "+refs/heads/$MIRROR:refs/remotes/$REMOTE/$MIRROR"
 up=$(git rev-parse upstream/main)
 fork_tip=$(git rev-parse "$REMOTE/$BRANCH")
 output upstream "$up"
@@ -84,38 +110,81 @@ if [[ $mirror != "$up" ]]; then
   fi
 fi
 
-# 2. Rebase the fork branch onto upstream when upstream moved.
-git checkout --quiet -B sync-work "$fork_tip"
-base=$(git merge-base sync-work "$up")
-rebased=0
+# 2. Merge what upstream changed since the last merged commit. A release lands as a squash, which leaves no merge for
+#    git to find that commit by, so $BASE_FILE records it (the first time, the fork point is right).
+work_branch=sync-work
+[[ ${MERGE_ONLY:-0} == 1 ]] && work_branch=upstream-merge
+git checkout --quiet -B "$work_branch" "$fork_tip"
+base=$(git show "$fork_tip:$BASE_FILE" 2>/dev/null || true)
+if [[ ! $base =~ ^[0-9a-f]{40}$ ]] || ! git merge-base --is-ancestor "$base" "$up" 2>/dev/null; then
+  base=$(git merge-base "$fork_tip" "$up")
+fi
+if git merge-base --is-ancestor "$fork_tip" "$up"; then
+  output released none
+  echo "No fork commits on top of upstream; nothing to release."
+  exit 0
+fi
+
+sides=$(mktemp -d)
+cleanup() {
+  for side in base theirs; do git worktree remove --force "$sides/$side" >/dev/null 2>&1 || true; done
+  rm -rf "$sides"
+}
+trap cleanup EXIT
+merged=0
 if [[ $base != "$up" ]]; then
-  # dist/ is build output: keep the side being rebased onto (upstream, then each replayed commit); rebuilt in step 4.
-  git config merge.sync-dist.name "keep the base's build output"
-  git config merge.sync-dist.driver true
-  attributes="$(git rev-parse --git-path info/attributes)"
-  mkdir -p "$(dirname "$attributes")"
-  grep -qx 'dist/** merge=sync-dist' "$attributes" 2>/dev/null || echo 'dist/** merge=sync-dist' >>"$attributes"
-  # Merge commits are flattened and commits upstream already has are skipped (git rebase does both); earlier fork
-  # releases are dropped, since step 4 makes a new one.
-  if ! GIT_SEQUENCE_EDITOR="sed -i -E 's/^pick ([0-9a-f]+) ${RELEASE_PREFIX} /drop \\1 ${RELEASE_PREFIX} /'" \
-    git rebase --quiet --interactive --onto "$up" "$base" sync-work >/dev/null 2>"$(git rev-parse --git-dir)/sync-rebase.log"; then
-    files=$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')
-    stopped=$(git log -1 --format='%h %s' REBASE_HEAD 2>/dev/null || echo unknown)
-    git rebase --abort || true
-    fail 3 conflict "Rebasing \`$BRANCH\` onto upstream main stopped on a conflict at \`$stopped\`.
+  # The fork's tip is branded, carries a release version and has its own dist/. Give the old upstream commit the same
+  # three, and brand the new one, so that only real changes are left to merge.
+  git worktree add --quiet --detach "$sides/base" "$base"
+  git worktree add --quiet --detach "$sides/theirs" "$up"
+  if ! brand_log=$(node "$PWD/scripts/fork-brand.mjs" --root "$sides/theirs" 2>&1) && [[ ${MERGE_ONLY:-0} != 1 ]]; then
+    fail 4 brand "\`scripts/fork-brand.mjs\` can't mark upstream main as \"[MC] Ensemble\": upstream renamed or moved a place it brands. Update \`RULES\` there. Nothing was pushed.
+
+\`\`\`
+$brand_log
+\`\`\`"
+  fi
+  # RULES may already describe newer upstream sources than these; the places it still finds are branded all the same.
+  node "$PWD/scripts/fork-brand.mjs" --root "$sides/base" >/dev/null 2>&1 || true
+  set_version "$sides/base" "$(version_at "$fork_tip")"
+  set_version "$sides/theirs" "$(version_at "$up")"
+  git -C "$sides/base" rm -r --quiet --ignore-unmatch dist
+  git -C "$sides/base" checkout --quiet "$fork_tip" -- dist
+  for side in base theirs; do
+    git -C "$sides/$side" add -u
+    git -C "$sides/$side" commit --quiet --allow-empty --no-verify -m "sync: $side"
+  done
+  conflict=0
+  git merge-recursive "$(git -C "$sides/base" rev-parse HEAD)" -- HEAD "$(git -C "$sides/theirs" rev-parse HEAD)" || conflict=1
+  files=$(git diff --name-only --diff-filter=U | sed 's/^/- `/; s/$/`/')
+  if [[ ${MERGE_ONLY:-0} == 1 ]]; then
+    mkdir -p "$(dirname "$BASE_FILE")"
+    echo "$up" >"$BASE_FILE"
+    git add "$BASE_FILE"
+    echo "Merged upstream $up into branch $work_branch, not committed. Conflicts:"
+    echo "${files:-(none)}"
+    echo "Fix them, run npm ci && npm run typecheck && npm test && npm run build, commit (with $BASE_FILE and dist/) and open a pull request into $BRANCH."
+    exit 0
+  fi
+  if [[ $conflict == 1 ]]; then
+    git reset --quiet --hard "$fork_tip"
+    fail 3 conflict "Merging upstream main into \`$BRANCH\` stopped on conflicts.
 
 Conflicted files:
 ${files:-"(none listed; see the run log)"}
 
-To resolve: \`git fetch upstream && git checkout $BRANCH && git rebase -i upstream/main\` (drop the \`${RELEASE_PREFIX}\` commits), fix the conflicts, run the tests, then \`git push --force-with-lease\`. The next hourly run releases it."
+To resolve: in a clean clone run \`MERGE_ONLY=1 scripts/upstream-sync.sh\`. It leaves the merge, with its conflicts, on a branch \`upstream-merge\`. Fix them, run the checks and \`npm run build\`, and merge the result into \`$BRANCH\` through a pull request. The next hourly run releases it."
   fi
-  rebased=1
+  merged=1
+elif [[ ${MERGE_ONLY:-0} == 1 ]]; then
+  echo "$BRANCH already has upstream $up; nothing to merge."
+  exit 0
 fi
-output rebased "$rebased"
+output merged "$merged"
 
-# 3. Brand, then checks. A rebase drops the last release commit, which carried the brand; this puts it back.
+# 3. Brand (new files or RULES may need it), then checks.
 if ! brand_log=$(node scripts/fork-brand.mjs 2>&1); then
-  fail 4 brand "Upstream main rebased cleanly onto \`$BRANCH\`, but \`scripts/fork-brand.mjs\` can't mark it as \"[MC] Ensemble\": upstream renamed or moved a place it brands. Update \`RULES\` there. Nothing was pushed.
+  fail 4 brand "Upstream main merged cleanly into \`$BRANCH\`, but \`scripts/fork-brand.mjs\` can't mark it as \"[MC] Ensemble\": upstream renamed or moved a place it brands. Update \`RULES\` there. Nothing was pushed.
 
 \`\`\`
 $brand_log
@@ -123,19 +192,13 @@ $brand_log
 fi
 echo "$brand_log"
 if ! bash -c "$CHECK_CMD"; then
-  fail 4 checks "Upstream main rebased cleanly onto \`$BRANCH\`, but type-check or tests failed. Nothing was pushed; see the run log."
+  fail 4 checks "Upstream main merged cleanly into \`$BRANCH\`, but type-check or tests failed. Nothing was pushed; see the run log."
 fi
 npm run build >/dev/null
 
-# 4. Release when the branch has its own commits and the tip isn't a release.
-own=$(git rev-list --count "$up..sync-work")
-tip_subject=$(git log -1 --format=%s sync-work)
-if [[ $own == 0 ]]; then
-  output released none
-  echo "No fork commits on top of upstream; nothing to release."
-  exit 0
-fi
-if [[ $rebased == 0 && $tip_subject == "$RELEASE_PREFIX"* ]]; then
+# 4. Release when upstream moved or the tip isn't a release.
+tip_subject=$(git log -1 --format=%s "$fork_tip")
+if [[ $merged == 0 && $tip_subject == "$RELEASE_PREFIX"* ]]; then
   output released none
   echo "Up to date: $tip_subject"
   exit 0
@@ -143,29 +206,26 @@ fi
 
 base_version=$(node -p 'require("./package.json").version')
 base_version=${base_version%%-*}
-last=$(git tag --list "v${base_version}-${SUFFIX}.*" | sed -E "s/^v${base_version//./\\.}-${SUFFIX}\.//" | grep -E '^[0-9]+$' | sort -n | tail -1 || true)
+last=$(sed -n -E "s/^v${base_version//./\\.}-${SUFFIX}\.([0-9]+)$/\1/p" <<<"$remote_tags" | sort -n | tail -1)
 version="${base_version}-${SUFFIX}.$(( ${last:-0} + 1 ))"
-VERSION="$version" node -e '
-  const fs = require("fs");
-  const version = process.env.VERSION;
-  for (const file of ["package.json", "orca-plugin.json"]) {
-    const json = JSON.parse(fs.readFileSync(file, "utf8"));
-    json.version = version;
-    fs.writeFileSync(file, JSON.stringify(json, null, 2) + "\n");
-  }
-  const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
-  lock.version = version;
-  if (lock.packages && lock.packages[""]) lock.packages[""].version = version;
-  fs.writeFileSync("package-lock.json", JSON.stringify(lock, null, 2) + "\n");
-'
+set_version . "$version"
 npm run build >/dev/null
+mkdir -p "$(dirname "$BASE_FILE")"
+echo "$up" >"$BASE_FILE"
 git add -u
-git add dist
-git commit --quiet -m "${RELEASE_PREFIX} v${version}" -m "Upstream ${up}, rebased: ${rebased}."
-git tag "v${version}"
-output version "$version"
-if ! push --force-with-lease="refs/heads/$BRANCH:$fork_tip" "$REMOTE" "sync-work:refs/heads/$BRANCH"; then
-  fail 5 push "Pushing the rebased \`$BRANCH\` was refused: it moved during the run (the next run retries), or the token can't push workflow files (set the SYNC_TOKEN secret)."
+git add dist "$BASE_FILE"
+git commit --quiet -m "${RELEASE_PREFIX} v${version}" -m "Upstream ${up}, merged: ${merged}."
+release_branch="${SUFFIX}-release/v${version}"
+head=$(git rev-parse HEAD)
+pushed=$(git ls-remote "$REMOTE" "refs/heads/$release_branch" | cut -f1)
+if [[ -n $pushed ]]; then git fetch --quiet --no-tags "$REMOTE" "$pushed"; fi
+# An earlier run may have pushed this very release and be waiting for its check or for a person: keep that commit.
+if [[ -n $pushed && $(git rev-parse "$pushed^{tree}" "$pushed^") == "$(git rev-parse "HEAD^{tree}" "HEAD^")" ]]; then
+  head=$pushed
+  echo "$release_branch already holds this release."
+elif ! push --force-with-lease="refs/heads/$release_branch:$pushed" "$REMOTE" "HEAD:refs/heads/$release_branch"; then
+  fail 5 push "Pushing \`$release_branch\` was refused: see the run log. (GitHub refuses GITHUB_TOKEN any push that changes \`.github/workflows/\`; if upstream did that, merge it by hand with \`MERGE_ONLY=1 scripts/upstream-sync.sh\`.)"
 fi
-push "$REMOTE" "refs/tags/v${version}"
-output released "v${version}"
+output version "$version"
+output branch "$release_branch"
+output head "$head"
