@@ -2,9 +2,8 @@
 // Marks this fork in everything Orca's UI shows of the plugin: its display name becomes "[MC] Ensemble" (the plugin id,
 // and so the install key michalchmura.ensemble, stays). See docs/fork.md.
 //
-// The sync (scripts/upstream-sync.sh) runs this after every rebase, and the release commit it makes carries the result.
-// Upstream's files are never patched by a fork commit, so their edits (a version bump next to "name", a new string
-// beside ours) can't conflict with the brand: each release re-applies it to whatever upstream has now.
+// The sync (scripts/upstream-sync.sh) runs this on upstream's side before every merge and on the result, so upstream's
+// edits (a version bump next to "name", a new string beside ours) can't conflict with the brand.
 //
 // Usage: node scripts/fork-brand.mjs [--check] [--root <dir>]
 //   Applies the brand (idempotent). --check changes nothing and exits 1 when something is not branded yet.
