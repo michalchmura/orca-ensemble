@@ -2,9 +2,9 @@
 # Takes the release branch scripts/upstream-sync.sh pushed into the protected nq/main, and publishes it.
 #
 #   release-pr.sh merge <branch> <version> <sha>
-#     Opens a pull request for the branch (or takes the open one), gets a real `test` check on exactly <sha>, and
-#     squash-merges once it passed. A pull request opened with GITHUB_TOKEN starts no workflow, so when nothing has
-#     checked <sha> yet this dispatches ci.yml on the branch. Branch protection applies in full: no --admin, no bypass.
+#     Gets a real `test` check on exactly <sha>, opens a pull request for the branch (or takes the open one), and
+#     squash-merges once the check passed. A pull request opened with GITHUB_TOKEN starts no workflow, so when nothing
+#     has checked <sha> yet this dispatches ci.yml on the branch. Branch protection applies in full: no --admin, no bypass.
 #   release-pr.sh publish
 #     When the fork branch's tip is a release (`nq-release: v<version>`) without its tag or GitHub release, makes them.
 #     So a release that a person merged, or a run that died after the merge, is finished by the next run. It pushes
@@ -51,6 +51,16 @@ merge() { # branch version sha
 
 Opened by the hourly sync, which merges it once \`test\` has passed on \`$sha\`, then tags and releases it."
 
+  # Start the check first: it needs no pull request, so the commit is tested even when opening one is refused below.
+  # A failure from an earlier run gets one fresh try; one from this run is final.
+  local check id status conclusion ignore=0
+  read -r id status conclusion <<<"$(latest_check "$sha")" || true
+  if [[ -z ${id:-} || ( $status == completed && $conclusion != success ) ]]; then
+    ignore=${id:-0}
+    echo "No passing \`test\` on $sha yet: dispatching ci.yml on $branch"
+    gh workflow run ci.yml --ref "$branch"
+  fi
+
   # A pull request from someone else's fork can use the same branch name; only this repository's own count.
   prs=$(gh pr list --base "$BRANCH" --state open --limit 200 --json number,headRefName,isCrossRepository \
     --jq ".[] | select(.isCrossRepository | not) | select(.headRefName | startswith(\"${SUFFIX}-release/v\")) | \"\(.number) \(.headRefName)\"")
@@ -77,14 +87,7 @@ Or, for this release only: [open the pull request]($SERVER/$GH_REPO/compare/$BRA
     gh pr close "$number" --comment "Superseded by #$pr (\`v$version\`)."
   done <<<"$prs"
 
-  # Get the check. A failure from an earlier run gets one fresh try; one from this run is final.
-  local check id status conclusion ignore=0 deadline=$((SECONDS + TIMEOUT))
-  read -r id status conclusion <<<"$(latest_check "$sha")" || true
-  if [[ -z ${id:-} || ( $status == completed && $conclusion != success ) ]]; then
-    ignore=${id:-0}
-    echo "No passing \`test\` on $sha yet: dispatching ci.yml on $branch"
-    gh workflow run ci.yml --ref "$branch"
-  fi
+  local deadline=$((SECONDS + TIMEOUT))
   while :; do
     check=$(latest_check "$sha")
     read -r id status conclusion <<<"$check" || true

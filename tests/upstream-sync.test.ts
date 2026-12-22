@@ -62,7 +62,7 @@ beforeEach(() => {
   mkdirSync(join(root, "bin"));
   writeFileSync(join(root, "bin", "gh"), `#!${process.execPath}\n${FAKE_GH}`, { mode: 0o755 });
   gh({ prs: [], checks: [], releases: [], conclusion: "success", mayCreate: true });
-});
+}, 60_000); // Seeding the repositories passes the default 10 s on a busy machine, and this suite gates releases.
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 // Just enough of gh: pull requests, check runs, ci.yml dispatches and releases, kept in gh.json next to the
@@ -222,6 +222,8 @@ describe("hourly sync", () => {
     gh({ mayCreate: false });
     const prepared = ok(sync());
     expect(merge(prepared).status).toBe(7);
+    // The commit is checked all the same, so the pull request a person opens is green at once.
+    expect(gh().checks.map((check) => check.sha)).toEqual([out(prepared, "head")]);
     expect(report()).toContain("Allow GitHub Actions to create and approve pull requests");
     expect(report()).toContain(`https://github.com/o/r/compare/nq/main...nq-release/v${base}-nq.1?expand=1`);
     gh({ prs: [{ number: 7, branch: "nq-release/v0.0.1-nq.1", title: "old", open: true }, { number: 8, branch: out(prepared, "branch"), title: "by hand", open: true }] });

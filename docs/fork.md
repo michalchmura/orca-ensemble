@@ -56,9 +56,9 @@ publishes it. Both work with the default `GITHUB_TOKEN`, without a bypass.
    `nq-release: v<upstream version>-nq.<n>` with the version in `package.json`, `package-lock.json` and
    `orca-plugin.json`, the brand and a fresh `dist/`, and pushes it to `nq-release/v<version>`. `-nq.<n>` is a semver
    prerelease, so it never collides with an upstream version.
-6. Opens a pull request for that branch, or takes the one that is open. GitHub starts no workflow for a pull request
-   opened with `GITHUB_TOKEN`, so the sync dispatches `ci.yml` on the branch, which puts a real `test` check on the
-   same commit. It squash-merges only that commit, and only once `test` passed.
+6. Dispatches `ci.yml` on that branch, which puts a real `test` check on its commit (GitHub starts no workflow for a
+   pull request opened with `GITHUB_TOKEN`), and opens a pull request for it, or takes the one that is open. It
+   squash-merges only that commit, and only once `test` passed.
 7. Tags the merged commit and publishes the GitHub release.
 
 **One setting.** Step 6 needs Settings → Actions → General → Workflow permissions → **Allow GitHub Actions to create and
