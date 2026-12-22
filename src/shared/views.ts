@@ -137,6 +137,8 @@ export interface StartInput {
   /** A project (new worktree) or an existing workspace path. */
   projectPath?: string;
   workspacePath?: string;
+  /** The focused workspace's id, so its own workspace is named when several share a folder (#49). */
+  workspaceId?: string | null;
   newWorkspace?: { name: string; baseBranch?: string };
   team: { kind: "file"; file: string; root: string } | { kind: "preset"; presetId: string } | { kind: "inline"; team: Team };
   request: string;

@@ -4,6 +4,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { agentCommand } from "../src/shared/agents";
 import { plannerPrompt } from "../src/shared/planner";
 import { OrcaAdapter, launchRefusal, type OrcaWorker } from "../src/worker/adapter";
 import { onAgentLaunch, onAgentPrompt, OPENCODE_HOOK_BUDGET_MS, OPENCODE_WARM_CATALOG_MS, OPENCODE_WARM_START_MS, shellWords, warmOpenCode, type HookDeps } from "../src/worker/hooks";
@@ -538,8 +539,34 @@ describe("the agents a host has", () => {
     expect(await adapter.installedAgents()).toBeNull();
   });
 
-  it("gives the planner the host's agents when it has them", () => {
-    expect(plannerPrompt("goal", "team.json", "en", ["claude", "antigravity", "dsh"])).toContain("for a in claude antigravity dsh;");
-    expect(plannerPrompt("goal", "team.json", "en")).toContain("for a in claude claude-agent-teams codex");
+  // The planner used to look each id up as a command (`command -v antigravity`), in bash syntax: antigravity runs as
+  // `agy`, and on Windows the planner's shell is PowerShell, so it always reported antigravity as not installed.
+  it("gives the planner the host's agents as Orca found them, so it does not look them up again", () => {
+    const prompt = plannerPrompt("goal", "team.json", "en", ["claude", "codex", "antigravity"]);
+    expect(prompt).toContain("Orca found these agent CLIs on this host");
+    expect(prompt).toContain("claude, codex, antigravity (command `agy`).");
+    expect(prompt).not.toContain("command -v");
+    expect(plannerPrompt("goal", "team.json", "zh", ["claude", "antigravity"])).toContain("Orca 检测到本机装了这些 agent CLI，团队文件的 agent 只能用这些 id，不必再自己检查：claude、antigravity (命令 `agy`)。");
+    expect(plannerPrompt("goal", "team.json", "zh-Hant", ["qwen-code"])).toContain("Orca 偵測到本機安裝了這些 agent CLI，團隊檔案的 agent 只能使用這些 id，不必再自行檢查：qwen-code (指令 `qwen`)。");
+  });
+
+  it("has the planner look for the known agents by their commands, in bash or PowerShell, when Orca can't say", () => {
+    for (const installed of [null, []]) {
+      const prompt = plannerPrompt("goal", "team.json", "en", installed);
+      expect(prompt).toContain("`command -v` in bash, `Get-Command` in PowerShell");
+      expect(prompt).toContain("antigravity (command `agy`)");
+      expect(prompt).toContain("cursor (command `cursor-agent`)");
+      expect(prompt).toContain("kiro (command `kiro-cli`)");
+      expect(prompt).toContain("dsh (command `dsh-tui`)");
+      expect(prompt).toContain("qwen-code (command `qwen`)");
+      expect(prompt).not.toContain("for a in");
+    }
+    expect(plannerPrompt("goal", "team.json", "zh")).toContain("bash 用 `command -v`，PowerShell 用 `Get-Command`");
+  });
+
+  it("names each agent's command where it is not the agent's id", () => {
+    expect(agentCommand("antigravity")).toBe("agy");
+    expect(agentCommand("claude-agent-teams")).toBe("claude");
+    expect(agentCommand("codex")).toBe("codex");
   });
 });

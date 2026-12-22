@@ -1,4 +1,5 @@
 // The planner: an agent that reads the project and writes a team file, which the team editor then opens.
+import { agentCommand } from "./agents";
 import { MODE_SPECS, type PromptLanguage } from "./modes";
 import { KNOWN_AGENTS } from "./team";
 
@@ -28,16 +29,36 @@ const EXAMPLE_ZH_HANT = {
   candidates: [{ name: "<簡短代號，可留空>", agent: "<agent cli>", model: "<選填的模型 id>", notes: "擅長 / 適合：…\n成本或速度：…\n不要交給它：…" }],
 };
 
-export function plannerPrompt(goal: string, file: string, language: PromptLanguage, known: readonly string[] = KNOWN_AGENTS): string {
+/**
+ * The planner's first step: the agents Orca found on the host (`orca agent installed`), by id, when it could say; else
+ * the known ones to look for. A team names an agent by its id, which is not always the command a shell finds (antigravity
+ * runs as `agy`), and the planner's shell can be PowerShell, so a check names each command and how bash and PowerShell look
+ * one up.
+ */
+function agentsStep(installed: readonly string[] | null, language: PromptLanguage): string {
+  const found = installed?.length ? installed : null;
+  const label = (agent: string, word: string) => (agentCommand(agent) === agent ? agent : `${agent} (${word} \`${agentCommand(agent)}\`)`);
+  if (language === "zh") {
+    if (found) return `1. Orca 检测到本机装了这些 agent CLI，团队文件的 agent 只能用这些 id，不必再自己检查：${found.map((agent) => label(agent, "命令")).join("、")}。`;
+    return `1. 查看本机装了下面哪些 agent CLI，只能用装了的。括号里是它的命令，团队文件的 agent 写前面的 id；按你的 shell 检查命令是否存在（bash 用 \`command -v\`，PowerShell 用 \`Get-Command\`）：${KNOWN_AGENTS.map((agent) => label(agent, "命令")).join("、")}。`;
+  }
+  if (language === "zh-Hant") {
+    if (found) return `1. Orca 偵測到本機安裝了這些 agent CLI，團隊檔案的 agent 只能使用這些 id，不必再自行檢查：${found.map((agent) => label(agent, "指令")).join("、")}。`;
+    return `1. 查看本機安裝了下面哪些 agent CLI，只能使用已安裝的。括號裡是它的指令，團隊檔案的 agent 寫前面的 id；依你的 shell 檢查指令是否存在（bash 用 \`command -v\`，PowerShell 用 \`Get-Command\`）：${KNOWN_AGENTS.map((agent) => label(agent, "指令")).join("、")}。`;
+  }
+  if (found) return `1. Orca found these agent CLIs on this host; a team's \`agent\` may name only these ids, and there is no need to check again: ${found.map((agent) => label(agent, "command")).join(", ")}.`;
+  return `1. Check which of these agent CLIs this host has, and use only those. In parentheses is the command a shell finds, where it differs from the id a team's \`agent\` names; check it the way your shell does (\`command -v\` in bash, \`Get-Command\` in PowerShell): ${KNOWN_AGENTS.map((agent) => label(agent, "command")).join(", ")}.`;
+}
+
+export function plannerPrompt(goal: string, file: string, language: PromptLanguage, installed: readonly string[] | null = null): string {
   const given = goal.trim();
-  const agents = known.join(" ");
   if (language === "zh") {
     return [
       "[ensemble] 请为这个项目设计一个智能体团队，并把它写成团队文件。团队由一个协调器带领，成员在协调器的工作区里各自运行在自己的 agent CLI 和模型上。",
       given ? `目标：${given}` : "没有给出目标：请先阅读项目（README、目录结构、主要源码），弄清它是什么、需要哪些工作，再写出目标。",
       "",
       "## 步骤",
-      `1. 用 shell 查看本机装了哪些 agent CLI：\`for a in ${agents}; do command -v $a >/dev/null && echo $a; done\`。只能用装了的。`,
+      agentsStep(installed, language),
       `2. 把团队写成 JSON 文件：${file}（相对当前目录；没有目录就创建）。格式与下面完全一致，键名保持英文：`,
       "```json",
       JSON.stringify(EXAMPLE_ZH, null, 2),
@@ -58,7 +79,7 @@ export function plannerPrompt(goal: string, file: string, language: PromptLangua
       given ? `目標：${given}` : "沒有提供目標：請先閱讀專案（README、目錄結構、主要原始碼），弄清楚它是什麼、需要哪些工作，再寫出目標。",
       "",
       "## 步驟",
-      `1. 用 shell 查看本機安裝了哪些 agent CLI：\`for a in ${agents}; do command -v $a >/dev/null && echo $a; done\`。只能使用已安裝的。`,
+      agentsStep(installed, language),
       `2. 把團隊寫成 JSON 檔案：${file}（相對於目前目錄；資料夾不存在就建立）。格式與下面完全一致，鍵名保持英文：`,
       "```json",
       JSON.stringify(EXAMPLE_ZH_HANT, null, 2),
@@ -78,7 +99,7 @@ export function plannerPrompt(goal: string, file: string, language: PromptLangua
     given ? `Goal: ${given}` : "No goal was given: first read the project (README, layout, main sources) to work out what it is and what work it needs, then write the goal yourself.",
     "",
     "## Steps",
-    `1. Check which agent CLIs are installed: \`for a in ${agents}; do command -v $a >/dev/null && echo $a; done\`. Use only installed ones.`,
+    agentsStep(installed, language),
     `2. Write the team as JSON to ${file} (relative to the current directory; create the folder if needed), in exactly this shape:`,
     "```json",
     JSON.stringify(EXAMPLE, null, 2),

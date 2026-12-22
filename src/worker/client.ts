@@ -19,7 +19,7 @@ export interface ClientDeps {
   send(terminalId: string, text: string): Promise<boolean>;
   state(terminalId: string): string | null;
   /** Orca's workspaces (worktrees and folders), to find the project of a worktree outside the project's folder. */
-  workspaces(): Promise<{ path: string; projectId?: string | null }[]>;
+  workspaces(): Promise<{ id?: string; path: string; projectId?: string | null }[]>;
   sleep?(ms: number): Promise<void>;
   now?(): number;
 }
@@ -146,7 +146,7 @@ const expand = (path: string) => (path.startsWith("~/") ? `${home()}${path.slice
  * Where to start: the project a path is in (or names), and the checkout to run in: the workspace the path is in (a
  * worktree may sit outside its project's folder), else the project's own folder.
  */
-function placeOf(projects: ProjectView[], workspaces: { path: string; projectId?: string | null }[], given: string): { project: ProjectView; path: string } | null {
+function placeOf(projects: ProjectView[], workspaces: { id?: string; path: string; projectId?: string | null }[], given: string): { project: ProjectView; path: string; workspaceId?: string } | null {
   // Orca keeps real paths (/private/tmp, not /tmp): follow links in what was given.
   const path = normalized(realOr(expand(given)));
   const inside = (root: string) => path === normalized(root) || path.startsWith(`${normalized(root)}/`);
@@ -156,7 +156,7 @@ function placeOf(projects: ProjectView[], workspaces: { path: string; projectId?
     projects.filter((entry) => inside(entry.path)).sort((a, b) => b.path.length - a.path.length)[0] ??
     projects.find((entry) => entry.name === given);
   if (!project) return null;
-  return { project, path: workspace ? normalized(workspace.path) : project.path };
+  return { project, path: workspace ? normalized(workspace.path) : project.path, ...(workspace?.id ? { workspaceId: workspace.id } : {}) };
 }
 
 function sessionLines(lead: LeadView): string[] {
@@ -313,7 +313,7 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
       const state = await api.state();
       const place = placeOf(state.projects, await deps.workspaces().catch(() => []), where);
       if (!place) return fail(`Orca has no project at ${where}. Add the folder to Orca first; \`orca-ensemble projects\` lists them.`);
-      const { project, path } = place;
+      const { project, path, workspaceId } = place;
       const mode = text(flags.mode);
       if (mode && !isTeamMode(mode)) return fail(`--mode takes ${TEAM_MODES.join(", ")}.`);
       const language = text(flags.language);
@@ -348,7 +348,7 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
       if (file?.errors.length) return fail(`The team file ${file.file} has problems: ${file.errors.join("; ")}`);
       const worktree = text(flags.worktree);
       const input: StartInput = {
-        ...(worktree ? { projectPath: project.path, newWorkspace: { name: worktree } } : { workspacePath: path }),
+        ...(worktree ? { projectPath: project.path, newWorkspace: { name: worktree } } : { workspacePath: path, ...(workspaceId ? { workspaceId } : {}) }),
         team: file ? { kind: "file", file: file.file, root: project.path } : preset ? { kind: "preset", presetId: preset.id } : { kind: "inline", team: blankTeam(DEFAULT_TEAM_NAME) },
         request: requestText,
         ...(mode ? { mode: mode as TeamMode } : {}),

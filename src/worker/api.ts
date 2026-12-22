@@ -7,7 +7,7 @@ import { excerpt, taskOf, type Run } from "../shared/collab";
 import { effectiveMode, inLanguage, isPromptLanguage, isTeamMode, languageFromLocale, PLUGIN_MESSAGE_PREFIX, type PromptLanguage, type TeamMode } from "../shared/modes";
 import { promptsFor } from "../shared/prompts";
 import { plannerPrompt } from "../shared/planner";
-import { teamFileName, TEAMS_DIR, KNOWN_AGENTS } from "../shared/team";
+import { teamFileName, TEAMS_DIR } from "../shared/team";
 import { blankTeam, checkTeam, newPresetId, teamTitle, type Preset, type Team } from "../shared/team";
 import type { AppState, LeadView, ShownInViewer, PanelViewer, PendingBriefView, ProjectView, RunDetail, RunView, StartInput } from "../shared/views";
 import type { OrcaAdapter } from "./adapter";
@@ -17,7 +17,7 @@ import { advance, endLead, resolveModel } from "./collab";
 import { newLaunchId, type LeadSession, type Store, type TeamSource } from "./store";
 import { ensureIgnored, makeInside, readPresets, saveTeamFile, teamFiles, teamOfLead, writePresets } from "./teams";
 import { modelChoices } from "./model-choices";
-import { baseName, isWslPath } from "../shared/paths";
+import { baseName, isWslPath, workspaceParts } from "../shared/paths";
 import { OrcaModels } from "./orca-models";
 import { BotHomeError, isBotHomePath } from "../shared/bots";
 import { isOwnHost, OtherHostError, UnknownHostError } from "../shared/hosts";
@@ -174,7 +174,7 @@ export function createApi(deps: ApiDeps) {
   async function refreshStates(workspaces: { id: string; path: string }[]): Promise<void> {
     const wanted = new Set<string>();
     for (const lead of store.leads().filter((entry) => !entry.endedAt)) {
-      const row = workspaces.find((entry) => entry.path === lead.path);
+      const row = (lead.workspaceId ? workspaces.find((entry) => entry.id === lead.workspaceId) : undefined) ?? workspaces.find((entry) => entry.path === lead.path);
       if (row) wanted.add(row.id);
       if (!lead.workspaceId && row) await store.patchLead(lead.terminalId, { workspaceId: row.id });
     }
@@ -190,8 +190,13 @@ export function createApi(deps: ApiDeps) {
 
   /** Fills in states no event reported yet, for the sessions the panel shows. */
   async function probeStates(): Promise<void> {
-    const terminals = [...store.leads().filter((lead) => !lead.endedAt).map((lead) => lead.terminalId), ...store.members().filter((member) => !store.lead(member.leadTerminalId)?.endedAt).map((member) => member.terminalId)];
-    const probed = await Promise.all(terminals.filter((id) => !adapter.stateOf(id)).slice(0, 12).map(async (id) => [id, await adapter.probeState(id)] as const));
+    const places = new Map<string, { path: string; workspaceId: string | null }>();
+    for (const lead of store.leads().filter((entry) => !entry.endedAt)) places.set(lead.terminalId, { path: lead.path, workspaceId: lead.workspaceId });
+    for (const member of store.members().filter((entry) => !store.lead(entry.leadTerminalId)?.endedAt)) {
+      const lead = store.lead(member.leadTerminalId);
+      if (lead) places.set(member.terminalId, { path: lead.path, workspaceId: lead.workspaceId });
+    }
+    const probed = await Promise.all([...places.keys()].filter((id) => !adapter.stateOf(id)).slice(0, 12).map(async (id) => [id, await adapter.probeState(id, places.get(id)?.path, places.get(id)?.workspaceId)] as const));
     probeCache = new Map(probed);
   }
   let probeCache = new Map<string, string | null>();
@@ -213,7 +218,7 @@ export function createApi(deps: ApiDeps) {
     await refreshStates(workspaces).catch(() => undefined);
     await probeStates().catch(() => undefined);
     const focusedRow = focusedId ? workspaces.find((row) => row.id === focusedId || focusedId.endsWith(`::${row.path}`)) : undefined;
-    const focusedPath = focusedRow?.path ?? (focusedId?.includes("::") ? focusedId.slice(focusedId.indexOf("::") + 2) : null);
+    const focusedPath = focusedRow?.path ?? workspaceParts(focusedId).path;
     const projectList = await projects();
     const focusedProject = projectList.find((project) => project.id === focusedRow?.projectId) ?? projectList.find((project) => focusedPath === project.path);
     // A workspace on a paired Orca server has the focus with its id and path there, though neither list has it.
@@ -263,17 +268,17 @@ export function createApi(deps: ApiDeps) {
    * Starts the lead in a terminal or a chat, as its team says; a chat Orca refuses here falls back to a terminal. Orca's
    * launch takes the model; where it refuses one for an agent, the terminal launch's hook adds the CLI's own flags.
    */
-  async function startLead(input: { path: string; team: Team; prompt: string; chatPrompt?: string }): Promise<{ terminalId: string; surface: Surface; note: LaunchNote }> {
+  async function startLead(input: { path: string; workspaceId?: string | null; team: Team; prompt: string; chatPrompt?: string }): Promise<{ terminalId: string; surface: Surface; note: LaunchNote }> {
     const lead = input.team.lead;
     const wanted = surfaceOf(lead);
     const model = lead.model && lead.agent === "pi" ? await resolveModel(lead.model) : lead.model;
     const prompt = input.prompt;
     let started: { terminalId: string; surface: Surface; note: LaunchNote };
     try {
-      started = await adapter.launch({ path: input.path, agent: lead.agent, model, effort: lead.effort, openCodeAgent: lead.openCodeAgent, prompt, chatPrompt: input.chatPrompt, focus: true, surface: wanted });
+      started = await adapter.launch({ path: input.path, workspaceId: input.workspaceId, agent: lead.agent, model, effort: lead.effort, openCodeAgent: lead.openCodeAgent, prompt, chatPrompt: input.chatPrompt, focus: true, surface: wanted });
     } catch (error) {
       if (!(error instanceof LaunchRefused) || wanted !== "chat") throw error;
-      started = await adapter.launch({ path: input.path, agent: lead.agent, model, effort: lead.effort, openCodeAgent: lead.openCodeAgent, prompt, focus: true, surface: "terminal" });
+      started = await adapter.launch({ path: input.path, workspaceId: input.workspaceId, agent: lead.agent, model, effort: lead.effort, openCodeAgent: lead.openCodeAgent, prompt, focus: true, surface: "terminal" });
     }
     await noteLaunchAdjustment(lead.agent, started.note);
     return started;
@@ -315,7 +320,8 @@ export function createApi(deps: ApiDeps) {
   /** Starts a lead in a workspace (existing, or a new worktree of a project) on a team, with the user's request. */
   async function start(input: StartInput): Promise<{ terminalId: string; workspaceId: string | null; path: string }> {
     // Where the lead will run: a new worktree of the project, else the workspace (or the project) named.
-    await onThisHost(input.newWorkspace && input.projectPath ? input.projectPath : (input.workspacePath ?? input.projectPath));
+    const target = input.newWorkspace && input.projectPath ? input.projectPath : (input.workspacePath ?? input.projectPath);
+    await onThisHost(target, input.newWorkspace ? null : input.workspaceId);
     const settings = await deps.settings();
     const picked = await resolveTeam(input.team);
     let team = picked.team;
@@ -348,13 +354,14 @@ export function createApi(deps: ApiDeps) {
     }
     const path = input.workspacePath ?? input.projectPath;
     if (!path) throw new Error("Pick a workspace or a project.");
-    await store.addLaunch({ id: launchId, kind: "lead", prompt, systemPrompt, lead: { ...base, workspaceId: null, path }, model, effort: team.lead.effort, createdAt: new Date().toISOString() });
-    const { terminalId } = await startLead({ path, team, prompt: marked, chatPrompt: chatMarked });
+    const workspaceId = input.workspaceId ?? null;
+    await store.addLaunch({ id: launchId, kind: "lead", prompt, systemPrompt, lead: { ...base, workspaceId, path }, model, effort: team.lead.effort, createdAt: new Date().toISOString() });
+    const { terminalId } = await startLead({ path, workspaceId, team, prompt: marked, chatPrompt: chatMarked });
     await store.updateIndex((index) => {
       const lead = index.leads[terminalId];
-      index.leads[terminalId] = { ...(lead ?? { ...base, terminalId, workspaceId: null, agentSessionId: null, createdAt: new Date().toISOString(), endedAt: null }), path, projectName: baseName(path) } as LeadSession;
+      index.leads[terminalId] = { ...(lead ?? { ...base, terminalId, workspaceId, agentSessionId: null, createdAt: new Date().toISOString(), endedAt: null }), workspaceId: lead?.workspaceId ?? workspaceId, path, projectName: baseName(path) } as LeadSession;
     });
-    return { terminalId, workspaceId: store.lead(terminalId)?.workspaceId ?? null, path };
+    return { terminalId, workspaceId: store.lead(terminalId)?.workspaceId ?? workspaceId, path };
   }
 
   /** Makes an agent already running in the focused workspace a team's lead. */
@@ -422,7 +429,7 @@ export function createApi(deps: ApiDeps) {
     const file = await runReportFile(lead, run.id);
     if (viewer) return fileForViewer(viewer, lead.path, file);
     const workspaces = await adapter.listWorkspaces().catch(() => []);
-    const ids = [...new Set([workspaces.find((row) => row.path === lead.path)?.id, lead.workspaceId].filter((id): id is string => !!id))];
+    const ids = [...new Set([lead.workspaceId, workspaces.find((row) => row.id === lead.workspaceId || row.path === lead.path)?.id].filter((id): id is string => !!id))];
     for (const workspaceId of ids) {
       try {
         await adapter.openFile(workspaceId, file);
@@ -464,16 +471,16 @@ export function createApi(deps: ApiDeps) {
     openOnServer: async (input: { environment: string; worktreeId: string }) => serverPanels.open(input),
     openTeamFile: async ({ root, file }: { root: string; file: string }, viewer?: PanelViewer) => openFileAt(root, file, viewer),
     /** Starts a planner agent that reads the project and writes a team file, opened in the team editor when done. */
-    planTeam: async ({ root, goal, name, language, agent, model }: { root: string; goal: string; name: string; language?: PromptLanguage; agent?: string; model?: string }) => {
-      await onThisHost(root);
+    planTeam: async ({ root, workspaceId, goal, name, language, agent, model }: { root: string; workspaceId?: string | null; goal: string; name: string; language?: PromptLanguage; agent?: string; model?: string }) => {
+      await onThisHost(root, workspaceId);
       const settings = await deps.settings();
       const lang = toLanguage(language, settings.language === "auto" ? languageFromLocale(deps.locale()) : settings.language);
       let file = `${TEAMS_DIR}/${teamFileName(name || "team")}`;
       for (let index = 2; existsSync(join(root, file)); index += 1) file = `${TEAMS_DIR}/${teamFileName(`${name || "team"}-${index}`)}`;
       const launchId = newLaunchId();
-      const prompt = plannerPrompt(goal, file, lang, (await adapter.installedAgents()) ?? KNOWN_AGENTS);
+      const prompt = plannerPrompt(goal, file, lang, await adapter.installedAgents());
       await store.addLaunch({ id: launchId, kind: "planner", prompt, systemPrompt: "", planner: { root, file, goal }, model, createdAt: new Date().toISOString() });
-      const { terminalId } = await adapter.launch({ path: root, agent: agent || "claude", model, prompt: `[ensemble:${launchId}]\n${prompt}`, focus: false });
+      const { terminalId } = await adapter.launch({ path: root, workspaceId, agent: agent || "claude", model, prompt: `[ensemble:${launchId}]\n${prompt}`, focus: false });
       if (!store.planner(terminalId)) await store.setPlanner({ terminalId, root, file, goal, status: "planning", errors: [], startedAt: new Date().toISOString(), endedAt: null });
       return { terminalId, file };
     },
@@ -533,7 +540,11 @@ export function createApi(deps: ApiDeps) {
       await onThisHost(root);
       return { file: await saveTeamFile(root, team, file) };
     },
-    teamFiles: async ({ root }: { root: string }) => teamFiles(root),
+    teamFiles: async ({ root }: { root: string }) => {
+      const hostId = await adapter.hostOf({ path: root });
+      if (hostId) throw new OtherHostError(hostId);
+      return teamFiles(root);
+    },
     presets: async () => readPresets(orca),
     savePreset: async ({ preset }: { preset: { id?: string; team: Team } }) => {
       const checked = checkTeam(preset.team);

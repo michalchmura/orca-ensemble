@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { toJson } from "../shared/json";
 import { inLanguage, isChinese, isPromptLanguage, languageFromLocale, PLUGIN_MESSAGE_PREFIX, TEAM_BIN } from "../shared/modes";
-import { dataDir, otherVersions, socketPath, versionDataDir } from "../shared/paths";
+import { dataDir, otherVersions, socketPath, versionDataDir, workspaceParts } from "../shared/paths";
 import type { ShimExec, ShimExecResult, ShimRequest } from "../shared/ipc";
 import type { Caller } from "./caller";
 import type { AppState, PanelViewer } from "../shared/views";
@@ -153,7 +153,7 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
       const row = adapter.agents.get(terminalId);
       const context = await adapter.focusedWorkspace().catch(() => null);
       const workspaceId = row?.workspaceId ?? context?.workspaceId ?? null;
-      const path = workspaceId?.includes("::") ? workspaceId.slice(workspaceId.indexOf("::") + 2) : null;
+      const path = workspaceParts(workspaceId).path;
       return path ? { workspaceId, path } : null;
     }).catch((error) => {
       orca.log(`prompt hook: ${String(error)}`);
