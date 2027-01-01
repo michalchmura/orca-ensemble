@@ -8,9 +8,9 @@
 import { execFile, execFileSync } from "node:child_process";
 import { closeSync, existsSync, openSync, readSync, statSync } from "node:fs";
 import { homedir, platform } from "node:os";
-import { delimiter, dirname, join, posix, win32 } from "node:path";
+import { delimiter, dirname, isAbsolute, join, posix, win32 } from "node:path";
 import { CHAT_HANDLE_PREFIX, chatHandleFromPaneKey, chatSessionId, isChatHandle, parseOmpModels, parsePiModels, type Surface } from "../shared/agents";
-import { commandLineTooLong, orcaCliName, workspaceParts } from "../shared/paths";
+import { commandLineTooLong, connectionDenied, orcaCliName, workspaceParts } from "../shared/paths";
 import { isOwnHost, LOCAL_HOST } from "../shared/hosts";
 import { botListings, type BotListing } from "../shared/bots";
 import { PairedServers, type PairedServer, type ServerWorkspace } from "./servers";
@@ -70,6 +70,14 @@ export function launchRefusal(message: string, code?: string): LaunchRefusal | n
   if (/does not support (?:--)?effort/i.test(message)) return "effort";
   if (/\b(?:unknown|unsupported|invalid|unavailable) effort\b|effort\b[^.\n]*\b(?:not found|not available|not supported|unavailable)/i.test(message)) return "effort";
   return null;
+}
+
+/** Whether a launch failed before reaching Orca because the caller's shell may not connect to it. */
+function launchConnectionDenied(error: unknown): boolean {
+  const failure = error as { code?: unknown; message?: unknown } | null | undefined;
+  if (connectionDenied(failure)) return true;
+  const message = typeof failure?.message === "string" ? failure.message : "";
+  return /\b(?:EPERM|EACCES)\b/.test(message) && /connect|permission denied/i.test(message);
 }
 
 const WORKTREE_SELECTOR_PREFIX = /^(?:id|folder|path|name|branch|identity|issue):/;
@@ -163,14 +171,18 @@ const LINUX_LAUNCHER = "orca-ide";
 
 /**
  * The `orca` CLI Orca ships beside the worker's executable (macOS: Contents/Resources/bin/orca; Windows:
- * resources\bin\orca.exe beside Orca.exe; a Linux package: resources/bin/orca-ide). On Windows only there: the
- * folders above an install in C:\Program Files include C:\, where any signed-in user can create one.
+ * resources\bin\orca.exe beside Orca.exe; a Linux package: resources/bin/orca-ide). On Windows only there, or from the
+ * runtime Orca ships in the same folder (resources\runtime\<name>\orca-runtime.exe, #60): the folders above an install in
+ * C:\Program Files include C:\, where any signed-in user can create one.
  */
 export function cliBeside(execPath: string, os: NodeJS.Platform = platform()): string | null {
   const name = orcaCliName(os);
   if (os === "win32") {
-    const cli = join(dirname(execPath), "resources", "bin", name);
-    return existsSync(cli) ? cli : null;
+    const dir = dirname(execPath);
+    const cli = join(dir, "resources", "bin", name);
+    if (existsSync(cli)) return cli;
+    const bundled = join(dir, "..", "..", "bin", name);
+    return /[\\/]resources[\\/]runtime[\\/][^\\/]+$/i.test(dir) && existsSync(bundled) ? bundled : null;
   }
   const marker = ".app/Contents/";
   const at = execPath.indexOf(marker);
@@ -225,6 +237,21 @@ export function cliMissing(os: NodeJS.Platform = platform()): string {
 }
 
 /**
+ * The `orca` CLI in the resources folder Orca names in the worker's environment. Since Orca runs plugins on its own
+ * compiled runtime, the worker's executable no longer says where Orca is: the runtime may sit under the resources folder
+ * or in the user's profile. Orca passes ORCA_APP_RESOURCES_PATH to it, and none of its ORCA_CLI_* variables (#60).
+ */
+export function cliInResources(env: NodeJS.ProcessEnv = process.env, os: NodeJS.Platform = platform()): string | null {
+  const resources = env.ORCA_APP_RESOURCES_PATH?.trim();
+  if (!resources || !isAbsolute(resources)) return null;
+  for (const name of os === "linux" ? [orcaCliName(os), LINUX_LAUNCHER] : [orcaCliName(os)]) {
+    const cli = join(resources, "bin", name);
+    if (existsSync(cli)) return cli;
+  }
+  return null;
+}
+
+/**
  * The `orca` CLI Orca names in the worker's own environment. Linux ships its CLI as a shim in the user-data folder
  * (nothing named `orca` sits beside the AppImage) and exports it to every process it starts as ORCA_CLI_COMMAND, with
  * ORCA_CLI_BIN_DIR as its folder.
@@ -241,7 +268,11 @@ export function cliFromEnv(env: NodeJS.ProcessEnv = process.env, os: NodeJS.Plat
  */
 export function cliOnPath(env: NodeJS.ProcessEnv = process.env, os: NodeJS.Platform = platform()): string | null {
   if (os === "win32") return null;
-  const name = orcaCliName(os);
+  return onPath(orcaCliName(os), env);
+}
+
+/** A program in one of the folders of `env.PATH`. */
+function onPath(name: string, env: NodeJS.ProcessEnv): string | null {
   for (const dir of (env.PATH ?? "").split(delimiter)) {
     if (!dir) continue;
     const candidate = join(dir, name);
@@ -261,12 +292,14 @@ function windowsVar(env: NodeJS.ProcessEnv, name: string): string | undefined {
 
 /**
  * How the worker runs Orca's CLI, with a small environment of its own aimed at the plugin's Orca profile (none of the
- * worker's ORCA_* variables, which would make the CLI act for someone else): the shell script macOS and Linux ship
- * through bash, the native launcher Windows ships directly, without a console window flashing up for each call.
+ * worker's ORCA_* variables, which would make the CLI act for someone else): the launcher macOS and Linux ship runs
+ * directly through its own shebang (an ELF wrapper on NixOS, `#!/usr/bin/env bash` elsewhere), with the worker's PATH
+ * kept so bash and the CLI's tools are found; the native launcher Windows ships runs directly, without a console window
+ * flashing up for each call.
  */
 export function cliCommand(cli: string, args: string[], profile: string, os: NodeJS.Platform = platform(), env: NodeJS.ProcessEnv = process.env): { file: string; args: string[]; options: { env: NodeJS.ProcessEnv; windowsHide: boolean } } {
   if (os !== "win32") {
-    return { file: "/bin/bash", args: [cli, ...args], options: { env: { HOME: homedir(), PATH: `${posix.dirname(cli)}:/usr/bin:/bin:/usr/sbin:/sbin`, TMPDIR: env.TMPDIR ?? "/tmp", ORCA_USER_DATA_PATH: profile }, windowsHide: true } };
+    return { file: cli, args, options: { env: { HOME: homedir(), PATH: `${posix.dirname(cli)}:${env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin"}`, TMPDIR: env.TMPDIR ?? "/tmp", ORCA_USER_DATA_PATH: profile }, windowsHide: true } };
   }
   const kept = Object.fromEntries(Object.entries(env).filter(([key, value]) => value && WINDOWS_ENV.has(key.toUpperCase())));
   const systemRoot = windowsVar(env, "SystemRoot") ?? "C:\\Windows";
@@ -299,7 +332,7 @@ export function senderCommand(os: NodeJS.Platform = platform()): string {
  */
 export function listModelsCommand(agent: "pi" | "omp", os: NodeJS.Platform = platform(), env: NodeJS.ProcessEnv = process.env, line = `${agent} --list-models`): { file: string; args: string[] } {
   if (os === "win32") return { file: windowsVar(env, "ComSpec") ?? "cmd.exe", args: ["/d", "/s", "/c", line] };
-  const shell = env.SHELL && existsSync(env.SHELL) ? env.SHELL : "/bin/zsh";
+  const shell = (env.SHELL && existsSync(env.SHELL) ? env.SHELL : null) ?? (os === "darwin" ? "/bin/zsh" : onPath("bash", env)) ?? "/bin/sh";
   return { file: shell, args: ["-lc", line] };
 }
 
@@ -331,8 +364,8 @@ export class OrcaAdapter {
   private readonly pinned: boolean;
 
   constructor(readonly orca: OrcaWorker) {
-    // Beside Orca's own executable on macOS and Windows; on Linux, the shim Orca names in this worker's environment.
-    this.cli = cliBeside(process.execPath) ?? cliFromEnv() ?? cliOnPath();
+    // In the resources folder Orca names, else beside its executable; on Linux, the shim Orca names in this worker's environment.
+    this.cli = cliInResources() ?? cliBeside(process.execPath) ?? cliFromEnv() ?? cliOnPath();
     // Orca names its profile folder in every plugin worker's environment; older Orcas leave it to a guess.
     const fromOrca = process.env.ORCA_USER_DATA_PATH || null;
     this.pinned = !!fromOrca;
@@ -734,7 +767,14 @@ export class OrcaAdapter {
   /** A launch's CLI call (as the lead when it is the one calling), with Orca's refusals as LaunchRefused. */
   private async launchCli<T>(args: string[], timeoutMs: number, as?: string | null): Promise<T> {
     try {
-      return await this.cliAs<T>(as, args, timeoutMs);
+      try {
+        return await this.cliAs<T>(as, args, timeoutMs);
+      } catch (error) {
+        const caller = callerIs(as);
+        if (!caller || !launchConnectionDenied(error)) throw error;
+        this.orca.log(`[ensemble] launch for ${caller.handle} was denied Orca access; retrying from the plugin.`);
+        return await this.runCli<T>(args, timeoutMs);
+      }
     } catch (error) {
       const message = (error as Error).message;
       const refused = launchRefusal(message, (error as { code?: string }).code);
@@ -1081,8 +1121,21 @@ export class OrcaAdapter {
     return this.agentModels("pi");
   }
 
-  async focusTerminal(terminalId: string): Promise<void> {
-    await this.orca.host.call("terminal.focus", { terminalId }).catch(() => this.runCli(["terminal", "switch", "--terminal", terminalId]).catch(() => undefined));
+  /**
+   * Shows an agent in Orca. Orca's host API and CLI can bring up a terminal, not a chat's tab: for a chat this opens its
+   * workspace, and `shown` says so (#90). Never throws; `shown` is null, with Orca's `error`, when nothing came up.
+   */
+  async focusTerminal(terminalId: string, workspaceId?: string | null): Promise<{ shown: "agent" | "workspace" | null; error?: string }> {
+    const failed = (error: unknown) => ({ shown: null, error: error instanceof Error ? error.message : String(error) });
+    if (isChatHandle(terminalId)) {
+      const workspace = worktreeSelector(workspaceId)?.replace(/^id:/, "");
+      if (!workspace) return { shown: null, error: "the chat's workspace is unknown" };
+      return this.orca.host.call("workspace.open", { workspaceId: workspace }).then(() => ({ shown: "workspace" as const }), failed);
+    }
+    return this.orca.host
+      .call("terminal.focus", { terminalId })
+      .catch(() => this.runCli(["terminal", "switch", "--terminal", terminalId]))
+      .then(() => ({ shown: "agent" as const }), failed);
   }
 
   async closeTerminal(terminalId: string): Promise<void> {

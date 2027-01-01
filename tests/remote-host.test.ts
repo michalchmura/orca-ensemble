@@ -68,7 +68,7 @@ function adapterFor(worker: OrcaWorker, cli: Cli = unpaired): OrcaAdapter {
 }
 
 function apiFor(worker: OrcaWorker, cli: Cli = unpaired, store = new Store(join(root, ".data"))) {
-  return createApi({ adapter: adapterFor(worker, cli), store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
+  return createApi({ adapter: adapterFor(worker, cli), store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
 }
 
 describe("host ids", () => {
@@ -319,7 +319,7 @@ describe("the launch hooks for a workspace on another host", () => {
     socket: "/tmp/orca-ensemble.sock",
     nodeBin: "/usr/local/bin/node",
     platform: "darwin",
-    settings: async () => ({ directive: true, defaultTeam: "", language: "auto" }),
+    settings: async () => ({ directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false, language: "auto" }),
     locale: () => "en",
     hostOf: vi.fn(async () => host),
   });
@@ -387,6 +387,6 @@ describe("the server's panel in a paired desktop's window", () => {
     const elsewhere = await api.openTeamFile({ root: other, file: ".agents/teams/web.team.json" }, viewer);
     expect(elsewhere).toMatchObject({ ok: false, error: expect.stringMatching(/Open the workspace/) });
     expect(elsewhere.show).toBeUndefined();
-    expect(await api.focus({ terminalId: "t1" }, viewer)).toEqual({ ok: true, show: { method: "terminal.focus", params: { terminalId: "t1" } } });
+    expect(await api.focus({ terminalId: "t1" }, viewer)).toEqual({ ok: true, shown: "agent", show: { method: "terminal.focus", params: { terminalId: "t1" } } });
   });
 });

@@ -9,7 +9,7 @@ import { promptsFor } from "../shared/prompts";
 import { plannerPrompt } from "../shared/planner";
 import { teamFileName, TEAMS_DIR } from "../shared/team";
 import { blankTeam, checkTeam, newPresetId, teamTitle, type Preset, type Team } from "../shared/team";
-import type { AppState, LeadView, ShownInViewer, PanelViewer, PendingBriefView, ProjectView, RunDetail, RunView, StartInput } from "../shared/views";
+import type { AppState, LeadRow, LeadView, ShownInViewer, PanelViewer, PendingBriefView, ProjectView, RunDetail, RunView, StartInput } from "../shared/views";
 import type { OrcaAdapter } from "./adapter";
 import { surfaceOf, type Surface } from "../shared/agents";
 import { LaunchRefused, type LaunchNote, type WorkspaceRow } from "./adapter";
@@ -54,12 +54,12 @@ export function runView(run: Run, memberOf: (agentId: string) => { agent: string
       const record = memberOf(member.agentId);
       return { role: member.role, agentId: member.agentId, title: member.title, state: member.state, task: excerpt(member.task, 280), retired: member.retired, agent: record?.agent ?? null, model: record?.model ?? null };
     }),
-    tasks: run.tasks.map((task) => ({ id: task.id, title: excerpt(task.title, 160), role: task.role, state: task.state, ownerTitle: task.ownerTitle, waitingOn: task.state === "todo" ? task.deps.filter((dep) => taskOf(run, dep)?.state !== "done") : [], plan: task.plan?.status ?? null, sentBack: task.feedback !== "" && task.state !== "done" })),
+    tasks: run.tasks.map((task) => ({ id: task.id, title: excerpt(task.title, 160), role: task.role, state: task.state, owner: task.owner, ownerTitle: task.ownerTitle, waitingOn: task.state === "todo" ? task.deps.filter((dep) => taskOf(run, dep)?.state !== "done") : [], plan: task.plan?.status ?? null, sentBack: task.feedback !== "" && task.state !== "done" })),
     posts: run.posts.slice(-40).map((post) => ({ seq: post.seq, round: post.round, author: post.author, kind: post.kind, text: excerpt(post.text, 600), to: post.to, at: post.at })),
     postCount: run.posts.length,
     claims: run.claims.map((claim) => ({ role: claim.role, path: claim.path || "." })),
     events: run.events.slice(-60),
-    batches: run.batches.map((batch) => ({ round: batch.round, title: excerpt(batch.title, 120), packets: batch.taskIds.length, warnings: batch.warnings.length, followUp: batch.followUp, summarized: batch.summaryAt !== null })),
+    batches: run.batches.map((batch) => ({ round: batch.round, title: excerpt(batch.title, 120), packets: batch.taskIds.length, taskIds: batch.taskIds, warnings: batch.warnings.length, followUp: batch.followUp, summarized: batch.summaryAt !== null })),
     handoffs: run.handoffs.map((handoff) => ({ seq: handoff.seq, at: handoff.at, from: handoff.from, to: handoff.to, taskId: handoff.taskId, kind: handoff.kind, context: excerpt(handoff.context, 300) })),
   };
 }
@@ -109,6 +109,7 @@ function pendingView(lead: LeadSession): PendingBriefView | null {
 
 const sourceText = (lead: LeadSession) => (lead.source.kind === "file" ? lead.source.file : lead.source.kind === "preset" ? "preset" : "inline");
 
+/** A lead session in full: its team, and its latest run whatever its state. */
 async function leadView(deps: ApiDeps & { live: (terminalId: string) => string | null }, lead: LeadSession): Promise<LeadView> {
   const { team, source } = await teamOfLead(deps.adapter.orca, lead);
   const run = deps.store.leadRun(lead.terminalId, false);
@@ -134,7 +135,38 @@ async function leadView(deps: ApiDeps & { live: (terminalId: string) => string |
     members: deps.store.members().filter((member) => member.leadTerminalId === lead.terminalId).map((member) => ({ terminalId: member.terminalId, role: member.role, title: member.title, agent: member.agent, model: member.model, state: deps.live(member.terminalId) ?? "unknown" })),
     pendingBrief: pendingView(lead),
     run: run ? runView(run, (agentId) => deps.store.member(agentId)) : null,
+    latestRun: run ? { id: run.id, status: run.status, updatedAt: run.updatedAt } : null,
     runCount: deps.store.allRuns().filter((entry) => entry.leadAgentId === lead.terminalId).length,
+  };
+}
+
+/** What `state()` may weigh as JSON: Orca refuses a reply over 1 MiB, so this leaves room for what changes around it. */
+const STATE_BYTES = 768 * 1024;
+
+const jsonBytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value) ?? "", "utf8");
+
+/** A lead as `state()` lists it: without its finished run, and without the team's roles and instructions. */
+function leadRow(view: LeadView): LeadRow {
+  const { lead, preset } = view.team;
+  return { ...view, team: { lead, preset }, run: view.run?.status === "active" ? view.run : null };
+}
+
+/**
+ * Keeps the reply under STATE_BYTES (#58): a run is tens of KB, and nothing bounds how many are active. Runs stay in the
+ * order the leads are listed (the focused workspace's first, then the newest) while they fit; the panel reads the
+ * others with `session` when their session is opened.
+ */
+function fitState(state: AppState): AppState {
+  let room = STATE_BYTES - jsonBytes({ ...state, leads: state.leads.map((lead) => ({ ...lead, run: null })) });
+  return {
+    ...state,
+    leads: state.leads.map((lead) => {
+      if (!lead.run) return lead;
+      const size = jsonBytes(lead.run);
+      if (size > room) return { ...lead, run: null };
+      room -= size;
+      return lead;
+    }),
   };
 }
 
@@ -232,10 +264,10 @@ export function createApi(deps: ApiDeps) {
     const place: "workspace" | "bot" | "unknown" = other?.workspace?.bot ? "bot" : resolved ? "workspace" : botHome || bot ? "bot" : "unknown";
     const agents = focusedId ? await adapter.listAgents(focusedId) : [];
     for (const row of agents) if (row.terminalId && !adapter.agents.has(row.terminalId)) adapter.agents.set(row.terminalId, { ...row, terminalId: row.terminalId, workspaceId: focusedId, at: Date.now() });
-    const leads = await Promise.all(store.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map((lead) => leadView({ ...deps, live: liveState }, lead)));
-    const inFocus = (lead: LeadView) => (focusedPath ? lead.path === focusedPath : false);
+    const leads = await Promise.all(store.leads().sort((a, b) => b.createdAt.localeCompare(a.createdAt)).slice(0, 40).map(async (lead) => leadRow(await leadView({ ...deps, live: liveState }, lead))));
+    const inFocus = (lead: LeadRow) => (focusedPath ? lead.path === focusedPath : false);
     leads.sort((a, b) => Number(inFocus(b)) - Number(inFocus(a)) || Number(a.ended) - Number(b.ended) || b.createdAt.localeCompare(a.createdAt));
-    return {
+    return fitState({
       focused: context ? {
         workspaceId: focusedId,
         name: context.displayName,
@@ -261,7 +293,7 @@ export function createApi(deps: ApiDeps) {
       server: adapter.onServer || viewer ? hostname() : null,
       viewer: !!viewed,
       pluginReady: { cli: adapter.cliPath !== null, problems: deps.problems() },
-    };
+    });
   }
 
   /**
@@ -399,7 +431,7 @@ export function createApi(deps: ApiDeps) {
   async function setMode(input: { terminalId: string; mode: TeamMode }): Promise<{ ok: boolean; error?: string; notified?: boolean }> {
     const lead = store.lead(input.terminalId);
     if (!lead) return { ok: false, error: "That session is gone." };
-    if (lead.locked) return { ok: false, error: inLanguage(lead.language, `This session is locked to ${lead.locked} mode.`, `本会话已锁定为${lead.locked === "team" ? "团队" : "委派"}模式。`, `本工作階段已鎖定為${lead.locked === "team" ? "團隊" : "委派"}模式。`) };
+    if (lead.locked) return { ok: false, error: inLanguage(lead.language, `This session is locked to ${lead.locked} mode.`, `本会话已锁定为${lead.locked === "team" ? "团队" : lead.locked === "swarm" ? "蜂群" : "委派"}模式。`, `本工作階段已鎖定為${lead.locked === "team" ? "團隊" : lead.locked === "swarm" ? "蜂群" : "委派"}模式。`) };
     const { team } = await teamOfLead(orca, lead);
     const next = input.mode === team.mode ? null : input.mode;
     await store.setSessionMode(input.terminalId, next);
@@ -475,14 +507,22 @@ export function createApi(deps: ApiDeps) {
       await onThisHost(root, workspaceId);
       const settings = await deps.settings();
       const lang = toLanguage(language, settings.language === "auto" ? languageFromLocale(deps.locale()) : settings.language);
+      // The planner agent and model: what was asked, else the plugin's planner defaults, else claude with its own model.
+      const plannerAgent = agent?.trim() || settings.plannerAgent.trim() || "claude";
+      const plannerModel = model?.trim() || settings.plannerModel.trim() || undefined;
       let file = `${TEAMS_DIR}/${teamFileName(name || "team")}`;
       for (let index = 2; existsSync(join(root, file)); index += 1) file = `${TEAMS_DIR}/${teamFileName(`${name || "team"}-${index}`)}`;
       const launchId = newLaunchId();
       const prompt = plannerPrompt(goal, file, lang, await adapter.installedAgents());
-      await store.addLaunch({ id: launchId, kind: "planner", prompt, systemPrompt: "", planner: { root, file, goal }, model, createdAt: new Date().toISOString() });
-      const { terminalId } = await adapter.launch({ path: root, workspaceId, agent: agent || "claude", model, prompt: `[ensemble:${launchId}]\n${prompt}`, focus: false });
+      await store.addLaunch({ id: launchId, kind: "planner", prompt, systemPrompt: "", planner: { root, file, goal }, model: plannerModel, createdAt: new Date().toISOString() });
+      const { terminalId } = await adapter.launch({ path: root, workspaceId, agent: plannerAgent, model: plannerModel, prompt: `[ensemble:${launchId}]\n${prompt}`, focus: false });
       if (!store.planner(terminalId)) await store.setPlanner({ terminalId, root, file, goal, status: "planning", errors: [], startedAt: new Date().toISOString(), endedAt: null });
       return { terminalId, file };
+    },
+    /** Forgets a planner job row (failed, finished or stuck) from the panel. */
+    dismissPlanner: async ({ terminalId }: { terminalId: string }) => {
+      await store.removePlanner(terminalId);
+      return { ok: true };
     },
     createTeam: async ({ root, name, presetId }: { root: string; name: string; presetId?: string }, viewer?: PanelViewer): Promise<{ file: string; opened: boolean; error?: string } & ShownInViewer> => {
       await onThisHost(root);
@@ -513,10 +553,15 @@ export function createApi(deps: ApiDeps) {
       return viewer && !input.newWorkspace ? { ...started, show: { method: "terminal.focus", params: { terminalId: started.terminalId } } } : started;
     },
     adopt,
-    focus: async ({ terminalId }: { terminalId: string }, viewer?: PanelViewer): Promise<{ ok: boolean } & ShownInViewer> => {
-      if (viewer) return { ok: true, show: { method: "terminal.focus", params: { terminalId } } };
-      await adapter.focusTerminal(terminalId);
-      return { ok: true };
+    // `shown` is "workspace" for a chat: Orca lets a plugin open the chat's workspace, not its tab. `title` is what the
+    // tab is called, when the plugin named it (a member's).
+    focus: async ({ terminalId }: { terminalId: string }, viewer?: PanelViewer): Promise<{ ok: boolean; shown: "agent" | "workspace" | null; title?: string; error?: string } & ShownInViewer> => {
+      if (viewer) return { ok: true, shown: "agent", show: { method: "terminal.focus", params: { terminalId } } };
+      const member = store.member(terminalId);
+      const lead = store.lead(member?.leadTerminalId ?? terminalId);
+      const seen = adapter.agents.get(terminalId);
+      const { shown, error } = await adapter.focusTerminal(terminalId, lead?.workspaceId ?? seen?.workspaceListId ?? seen?.workspaceId);
+      return { ok: shown !== null, shown, ...(member ? { title: member.tabName ?? member.title } : {}), ...(error ? { error } : {}) };
     },
     endSession: async ({ terminalId }: { terminalId: string }) => {
       await endLead(terminalId);

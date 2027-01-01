@@ -87,6 +87,19 @@ describe("Orchestra over a stub adapter", () => {
     expect(calls).toEqual([["orchestration", "worker-start", "--help"]]);
   });
 
+  it("does nothing and answers false for a handoff when the CLI has no orchestration", async () => {
+    const { adapter, calls } = stub(() => {
+      throw new Error("error: unknown command 'orchestration'");
+    });
+    expect(await detectOrchestration(adapter)).toBe(false);
+    const orchestra = new Orchestra(adapter, () => "term_lead");
+    const execs: string[][] = [];
+    const member = { handle: "term_member", exec: async (args: string[]) => (execs.push(args), {}) };
+    expect(await asCaller(member as never, () => orchestra.handoff("term_member", "ctx_r", "Ensemble", "body"))).toBe(false);
+    expect(execs).toEqual([]);
+    expect(calls).toEqual([["orchestration", "worker-start", "--help"]]);
+  });
+
   it("stops letting a dispatch tell the member's turn once the plugin sent the member work itself", async () => {
     const { adapter } = stub(() => ({}));
     expect(await detectOrchestration(adapter)).toBe(true);
@@ -98,6 +111,35 @@ describe("Orchestra over a stub adapter", () => {
     expect(orchestra.governs({ dispatchId: "ctx_typed" })).toBe(false);
     // A new dispatch (the follow-up Orca makes) governs again.
     expect(orchestra.governs({ dispatchId: "ctx_next" })).toBe(true);
+  });
+});
+
+describe("a member's own handoff", () => {
+  beforeEach(() => resetOrchestrationSupport());
+  afterEach(() => resetOrchestrationSupport());
+
+  it("sends Orca's handoff mail from the member's own shell to the receiver's dispatch, and nothing as the plugin", async () => {
+    const { adapter, calls } = stub(() => ({}));
+    expect(await detectOrchestration(adapter)).toBe(true);
+    const orchestra = new Orchestra(adapter, () => "term_lead");
+    const execs: string[][] = [];
+    const member = { handle: "term_member", exec: async (args: string[]) => (execs.push(args), { messageId: "msg_h" }) };
+    expect(await asCaller(member as never, () => orchestra.handoff("term_member", "ctx_r", "Ensemble", "Handoff body"))).toBe(true);
+    expect(execs).toEqual([["orchestration", "send", "--type", "handoff", "--to", "dispatch:ctx_r", "--subject", "Ensemble", "--body", "Handoff body"]]);
+    expect(calls.filter((args) => args[1] === "send")).toEqual([]);
+    // Not the member calling (a sweep), or another agent: nothing is sent.
+    expect(await orchestra.handoff("term_member", "ctx_r", "Ensemble", "x")).toBe(false);
+    const other = { handle: "term_other", exec: async () => ({}) };
+    expect(await asCaller(other as never, () => orchestra.handoff("term_member", "ctx_r", "Ensemble", "x"))).toBe(false);
+    expect(execs).toHaveLength(1);
+  });
+
+  it("answers false when Orca refuses the mail", async () => {
+    const { adapter } = stub(() => ({}));
+    expect(await detectOrchestration(adapter)).toBe(true);
+    const orchestra = new Orchestra(adapter, () => "term_lead");
+    const member = { handle: "term_member", exec: async () => { throw new Error("dispatch_inactive"); } };
+    expect(await asCaller(member as never, () => orchestra.handoff("term_member", "ctx_r", "Ensemble", "x"))).toBe(false);
   });
 });
 

@@ -2,9 +2,11 @@
 import { useEffect, useState, type CSSProperties } from "react";
 import { runtimeLabel, teamTitle, type Preset, type Team } from "../../shared/team";
 import type { AppState } from "../../shared/views";
+import { focusAgent } from "../focus";
 import { t } from "../i18n";
 import { Badge, Button, Empty, Icon, Spinner } from "../kit";
 import { call } from "../orca";
+import { AgentModelPicker } from "../team/controls";
 import type { EditedFile } from "./file-editor";
 import { useTeamFiles, type TeamFileEntry } from "./team-files";
 
@@ -29,6 +31,8 @@ export function TeamsTab({ state, refresh, onEditPreset, onEditFile }: { state: 
   const [confirming, setConfirming] = useState<string | null>(null);
   const [goal, setGoal] = useState("");
   const [planName, setPlanName] = useState("");
+  const [planAgent, setPlanAgent] = useState(state.settings.plannerAgent);
+  const [planModel, setPlanModel] = useState(state.settings.plannerModel);
   const [planning, setPlanning] = useState(false);
   const [renaming, setRenaming] = useState<{ id: string; name: string; error: string | null } | null>(null);
   useEffect(load, [state.presets.length]);
@@ -107,18 +111,23 @@ export function TeamsTab({ state, refresh, onEditPreset, onEditFile }: { state: 
           </div>
           <span className="tiny muted">{t("app.teams.planHint")}</span>
           <textarea className="textarea" rows={2} value={goal} placeholder={t("app.teams.planGoalHint")} onChange={(event) => setGoal(event.target.value)} />
+          <AgentModelPicker agent={planAgent} model={planModel} onChange={(nextAgent, nextModel) => { setPlanAgent(nextAgent); setPlanModel(nextModel); }} />
           <div className="row">
             <input className="input" value={planName} placeholder={t("app.teams.newName")} onChange={(event) => setPlanName(event.target.value)} />
             <Button icon="sparkles" disabled={planning} onClick={() => {
               setPlanning(true);
-              void call("planTeam", { root, workspaceId: state.focused?.workspaceId ?? undefined, goal, name: planName.trim() || "team" }).then(() => { setGoal(""); refresh(); }, (reason: unknown) => setError(String(reason))).finally(() => setPlanning(false));
+              const agent = planAgent.trim();
+              const model = planModel.trim();
+              void call("planTeam", { root, workspaceId: state.focused?.workspaceId ?? undefined, goal, name: planName.trim() || "team", ...(agent ? { agent } : {}), ...(model ? { model } : {}) }).then(() => { setGoal(""); refresh(); }, (reason: unknown) => setError(String(reason))).finally(() => setPlanning(false));
             }}>{t("app.teams.planGo")}</Button>
           </div>
           {state.planners.map((job) => (
             <div key={job.terminalId} className="row small" style={{ "--gap": "6px" } as CSSProperties}>
               {job.status === "planning" ? <Spinner /> : <Icon name={job.status === "done" ? "check" : "alert"} style={{ color: job.status === "done" ? "var(--ok)" : "var(--bad)" }} />}
               <span className="grow ellipsis">{t(job.status === "planning" ? "app.teams.planning" : job.status === "done" ? "app.teams.planned" : "app.teams.planFailed", { file: job.file.split("/").pop() ?? job.file })}</span>
-              {job.status === "done" ? <Button size="sm" variant="ghost" icon="external" onClick={() => open(job.file)} /> : <Button size="sm" variant="ghost" icon="terminal" title={t("app.focus")} onClick={() => void call("focus", { terminalId: job.terminalId })} />}
+              {job.status === "done" ? <Button size="sm" variant="ghost" icon="external" onClick={() => open(job.file)} /> : null}
+              {job.status === "planning" ? <Button size="sm" variant="ghost" icon="terminal" title={t("app.focus")} onClick={() => focusAgent(job.terminalId)} /> : null}
+              <Button size="sm" variant="ghost" icon="x" title={t("app.teams.dismiss")} onClick={() => void call("dismissPlanner", { terminalId: job.terminalId }).then(() => refresh())} />
             </div>
           ))}
         </div>

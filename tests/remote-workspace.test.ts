@@ -59,7 +59,7 @@ async function apiFor(rows: WorkspaceRow[], projects: ProjectRow[] = [], context
   const adapter = new OrcaAdapter(workerWith(rows, projects, context));
   const store = new Store(join(root, ".data"));
   await store.load();
-  return createApi({ adapter, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
+  return createApi({ adapter, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
 }
 
 const row = (id: string, path: string, hostId: string | null, kind: WorkspaceRow["kind"] = "worktree"): WorkspaceRow => ({ id, kind, name: "main", path, branch: "main", hostId });

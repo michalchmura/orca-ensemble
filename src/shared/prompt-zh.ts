@@ -1,7 +1,7 @@
 // What the plugin tells agents, in Simplified Chinese: the twin of prompt.ts, with the same exports and signatures. Keep
 // the two files in step: a rule added to one belongs in the other. Commands, JSON field names and values, ids and the
 // message prefix stay as they are; everything else is Chinese, and the agents are told to reply in Chinese.
-import { briefText, inboxText, stalledTasks, taskBoardText, taskReady, TO_ALL, type BoardPost, type BoardTask, type Brief, type Run, type RunMember } from "./collab";
+import { briefText, inboxText, runFinished, stalledHandoffs, stalledTasks, taskBoardText, taskReady, TO_ALL, type BoardPost, type BoardTask, type Brief, type Handoff, type Run, type RunMember } from "./collab";
 import { LEAD_TOOLS, MEMBER_TOOLS, MODE_SPECS, PLUGIN_MESSAGE_PREFIX, TEAM_BIN, type TeamMode } from "./modes";
 import { isWindowsPath } from "./paths";
 import type { RoleNote } from "./prompt";
@@ -307,8 +307,27 @@ export function taskReminderPrompt(run: Run, tasks: readonly BoardTask[]): strin
   ].join("\n");
 }
 
-/** What the lead hears about tasks whose owners stopped without finishing them, and were reminded already; "" when none. */
+/** A swarm member whose turn ended while it still holds work handed to it: continue it and finish with handoff or report. */
+export function swarmReminderPrompt(run: Run, handoffs: readonly Handoff[]): string {
+  const first = handoffs[0]!;
+  const from = run.members.find((member) => member.agentId === first.from)?.title ?? first.from;
+  const what = handoffs.length === 1 ? ` ${from} 交给你的工作` : ` ${handoffs.length} 个仍等你的交接（最新来自 ${from}）`;
+  return [
+    `${PLUGIN_MESSAGE_PREFIX} 蜂群运行 ${run.id}：你的回合结束了，但你手上还有${what}。`,
+    first.context.trim() ? `## 交接内容\n${first.context.trim()}` : "",
+    "",
+    `- 继续完成它。做完后：如果该由别人接着做，用 \`${M.handoff}\` 把进展交给对方；如果目标已经达成，用 \`${M.report}\` 把结果交回协调器并结束你的回合。`,
+    `- 还在做，或在等什么（别人的答复、后台命令）：用一句话说明在等什么，然后结束你的回合。工作仍归你。`,
+  ].filter((line, index) => line !== "" || index > 0).join("\n");
+}
+
+/** What the lead hears about tasks or swarm handoffs whose owners stopped without finishing them, and were reminded already; "" when none. */
 export function stalledLine(run: Run): string {
+  const handoffs = stalledHandoffs(run);
+  if (handoffs.length) {
+    const list = handoffs.map((handoff) => `H${handoff.seq}（${run.members.find((member) => member.agentId === handoff.to)?.title ?? handoff.to}）`).join("、");
+    return `${list}仍未关闭，负责的成员停下时没有把工作交出去或交回结果：用 \`${T.send}\` 叫醒该成员，或结束运行（\`${T.close}\`）并向用户汇报。`;
+  }
   const stalled = stalledTasks(run);
   if (!stalled.length) return "";
   return `${stalled.map((task) => `${task.id}（${task.ownerTitle ?? "?"}）`).join("、")}的负责人停下时没有完成任务：用 \`${T.send}\` 叫醒负责人，或把任务收回（\`${T.tasks}\`，state "todo"，再用 role 改派给别的角色）。`;
@@ -349,6 +368,10 @@ export function leadNoticePrompt(run: Run): string {
     return `${PLUGIN_MESSAGE_PREFIX} 团队运行 ${run.id}「${run.title}」的第 ${run.round}/${run.rounds} 轮已结束${open ? `，还有 ${open} 个任务未完成` : ""}。${stalled}运行 \`${T.wait}\`（会立即返回）和 \`${T.board}\` 阅读黑板，对照需求简报的验收标准检查已完成的任务，把未达标的打回（\`${T.tasks}\`），然后用简体中文向用户汇报。`;
   }
   if (run.mode === "swarm") {
+    if (!runFinished(run)) {
+      const stalled = stalledLine(run);
+      return `${PLUGIN_MESSAGE_PREFIX} 蜂群运行 ${run.id}「${run.title}」尚未结束。${stalled}运行 \`${T.wait}\`（会立即返回）查看目前的结果，然后用简体中文向用户汇报。`;
+    }
     return `${PLUGIN_MESSAGE_PREFIX} 蜂群运行 ${run.id}「${run.title}」：所有成员都已把结果交回。运行 \`${T.wait}\`（会立即返回）收集结果，逐条检查成功标准，然后用简体中文向用户汇报。你的回复会记录为这次蜂群运行的总结。`;
   }
   return `${PLUGIN_MESSAGE_PREFIX} 委派运行 ${run.id}「${run.title}」：所有成员都已完成。运行 \`${T.wait}\`（会立即返回）收集他们的结果，然后用简体中文向用户汇报。`;
@@ -404,7 +427,7 @@ function swarmBoardProtocol(run: Run): string[] {
 }
 
 /** The first message to the entry member of a swarm run: the agreed brief/goal and the handoff protocol. */
-export function swarmKickoffPrompt(run: Run, brief: Brief, roster: readonly RoleNote[], role: RoleNote, header = ""): string {
+export function swarmKickoffPrompt(run: Run, brief: Brief, roster: readonly RoleNote[], role: RoleNote, header = "", entryContext = ""): string {
   return [
     `${PLUGIN_MESSAGE_PREFIX} 蜂群运行 ${run.id} 已启动。用户和协调器已商定这份目标：`,
     "",
@@ -413,6 +436,7 @@ export function swarmKickoffPrompt(run: Run, brief: Brief, roster: readonly Role
     "## 本次蜂群的成员",
     ...rosterLines(roster),
     `你是「${role.name}」。入口成员，第一个接到目标。${header}`,
+    ...(entryContext.trim() ? ["", "## 协调器的开场说明", entryContext.trim()] : []),
     "",
     "## 蜂群如何工作",
     ...swarmBoardProtocol(run),

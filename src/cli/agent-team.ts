@@ -6,7 +6,7 @@ import { connect } from "node:net";
 import { dirname, join } from "node:path";
 import { callerFromStatus, callerHandle, sharedCallerProblem, sharedToolCaller } from "../shared/agents";
 import { jsonInputProblem } from "../shared/json";
-import { runningSocket, socketOwner, socketPath } from "../shared/paths";
+import { connectionDenied, deniedMessage, runningSocket, socketOwner, socketPath } from "../shared/paths";
 import { runOrca } from "./orca-cli";
 
 function pluginRoot(): string {
@@ -92,6 +92,7 @@ async function main(): Promise<number> {
   const paths = [...new Set([process.env.AGENT_TEAM_SOCKET, socketPath(pluginRoot()), runningSocket()].filter((path): path is string => !!path))];
   const warned = new Set<string>();
   const reach = async (): Promise<Outcome> => {
+    let denied: Outcome | null = null;
     for (const path of paths) {
       const owner = socketOwner(path);
       if (owner === "foreign" && !warned.has(path)) {
@@ -100,9 +101,10 @@ async function main(): Promise<number> {
       }
       if (owner !== "own") continue;
       const outcome = await send(path, request);
-      if (outcome.kind !== "unreachable") return outcome;
+      if (outcome.kind === "denied") denied = outcome;
+      else if (outcome.kind !== "unreachable") return outcome;
     }
-    return { kind: "unreachable" };
+    return denied ?? { kind: "unreachable" };
   };
   // Reading commands are safe to send again when the plugin restarted under them (Orca reloads it on updates).
   const safe = new Set(["help", "status", "wait", "board", "read"]);
@@ -111,6 +113,11 @@ async function main(): Promise<number> {
     if (outcome.kind === "reply") {
       (outcome.isError ? process.stderr : process.stdout).write(outcome.text.endsWith("\n") ? outcome.text : `${outcome.text}\n`);
       return outcome.isError ? 1 : 0;
+    }
+    // Trying again won't change what this shell may do.
+    if (outcome.kind === "denied") {
+      process.stderr.write(`${deniedMessage("agent-team", outcome.code)}\n`);
+      return 2;
     }
     const retry = safe.has(command) && attempt < 8;
     if (outcome.kind === "dropped" && retry) {
@@ -130,15 +137,19 @@ async function main(): Promise<number> {
   }
 }
 
-type Outcome = { kind: "reply"; text: string; isError: boolean } | { kind: "dropped" } | { kind: "unreachable" };
+type Outcome = { kind: "reply"; text: string; isError: boolean } | { kind: "dropped" } | { kind: "unreachable" } | { kind: "denied"; code: string };
 
-/** One request over the socket: the plugin's reply, the connection dropped before one, or no plugin listening. */
+/**
+ * One request over the socket: the plugin's reply, the connection dropped before one, no plugin listening, or a
+ * connection this shell may not make.
+ */
 function send(path: string, request: unknown): Promise<Outcome> {
   return new Promise((resolve) => {
     const socket = connect(path);
     let buffer = "";
     let reply: { text: string; isError: boolean } | null = null;
     let connected = false;
+    let denied: string | null = null;
     socket.setEncoding("utf8");
     socket.setTimeout(620_000, () => {
       socket.destroy();
@@ -180,9 +191,12 @@ function send(path: string, request: unknown): Promise<Outcome> {
         }
       }
       if (reply) resolve({ kind: "reply", text: reply.text, isError: reply.isError });
-      else resolve(connected ? { kind: "dropped" } : { kind: "unreachable" });
+      else if (connected) resolve({ kind: "dropped" });
+      else resolve(denied ? { kind: "denied", code: denied } : { kind: "unreachable" });
     });
-    socket.on("error", () => undefined);
+    socket.on("error", (error: NodeJS.ErrnoException) => {
+      if (connectionDenied(error)) denied = String(error.code);
+    });
   });
 }
 

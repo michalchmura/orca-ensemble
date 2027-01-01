@@ -33,6 +33,12 @@ function socketOwner(path, uid = process.getuid?.()) {
     return "none";
   }
 }
+function connectionDenied(error) {
+  return error?.code === "EPERM" || error?.code === "EACCES";
+}
+function deniedMessage(command, code) {
+  return `${command}: this shell is not allowed to connect to the Ensemble plugin (${code} on its socket), so nothing was sent. The plugin itself may be running. The agent's sandbox is the likely cause: run this command outside the sandbox (ask the user to approve it), or start the agent with full access.`;
+}
 function currentFile(home = (0, import_node_os.homedir)()) {
   return (0, import_node_path.join)(home, ".orca-ensemble", "current.json");
 }
@@ -59,15 +65,17 @@ function socketsOf(named) {
   return [...new Set([named, process.env.ORCA_ENSEMBLE_SOCKET, root ? socketPath(root) : null, current].filter((path) => !!path))];
 }
 async function reach(paths, request, timeoutMs) {
+  let denied = null;
   for (const path of paths) {
     const owner = socketOwner(path);
     if (owner === "foreign") process.stderr.write(`orca-ensemble: ${path} belongs to another user; not using it.
 `);
     if (owner !== "own") continue;
     const answer = await send(path, request, timeoutMs);
-    if (answer !== "unreachable") return answer;
+    if (typeof answer === "object" && "denied" in answer) denied = answer;
+    else if (answer !== "unreachable") return answer;
   }
-  return "unreachable";
+  return denied ?? "unreachable";
 }
 function readStdin() {
   return new Promise((resolve) => {
@@ -108,7 +116,7 @@ function send(path, request, timeoutMs) {
         finish({ text: "The plugin sent an answer that is not JSON.", isError: true });
       }
     });
-    socket.on("error", () => finish(connected ? "dropped" : "unreachable"));
+    socket.on("error", (error) => finish(connected ? "dropped" : connectionDenied(error) ? { denied: String(error.code) } : "unreachable"));
     socket.on("close", () => finish(connected ? "dropped" : "unreachable"));
   });
 }
@@ -144,6 +152,13 @@ async function main() {
   const answer = await reach(paths, request, timeoutMs);
   if (answer === "unreachable") {
     const message = "orca-ensemble: Orca with the Ensemble plugin is not running (open Orca and enable the plugin in Settings → Plugins).";
+    process.stderr.write(json ? `${JSON.stringify({ ok: false, error: message })}
+` : `${message}
+`);
+    return 2;
+  }
+  if (typeof answer === "object" && "denied" in answer) {
+    const message = deniedMessage("orca-ensemble", answer.denied);
     process.stderr.write(json ? `${JSON.stringify({ ok: false, error: message })}
 ` : `${message}
 `);

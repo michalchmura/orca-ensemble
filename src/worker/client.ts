@@ -7,7 +7,7 @@ import type { ShimRequest, ShimResponse } from "../shared/ipc";
 import { isPromptLanguage, isTeamMode, TEAM_MODES, type PromptLanguage, type TeamMode } from "../shared/modes";
 import { BOT_SKILL } from "../shared/bot-skill";
 import { blankTeam, teamTitle } from "../shared/team";
-import type { LeadView, ProjectView, RunDetail, StartInput } from "../shared/views";
+import type { LeadRow, ProjectView, RunDetail, StartInput } from "../shared/views";
 import type { Api } from "./api";
 
 export const CLIENT_BIN = "orca-ensemble";
@@ -27,7 +27,7 @@ export interface ClientDeps {
 type Args = { words: string[]; flags: Record<string, string | true> };
 
 /** Flags that take a value: `--team web`. The rest (`--open`, `--all`, `--wait`) are switches. */
-const VALUED: ReadonlySet<string> = new Set(["team", "preset", "mode", "language", "worktree", "timeout"]);
+const VALUED: ReadonlySet<string> = new Set(["team", "preset", "mode", "language", "worktree", "timeout", "name", "agent", "model"]);
 
 /** The command line after the command: `--name value`, `--name=value`, `--flag`, and the rest as words. */
 export function parseArgs(input: unknown): Args {
@@ -64,12 +64,18 @@ export const CLIENT_HELP = `${CLIENT_BIN}: run tasks with an Ensemble agent team
 
   ${CLIENT_BIN} projects                         Orca's projects, their team files, and the presets
   ${CLIENT_BIN} presets                          The preset teams: lead, roles, candidates, mode
+  ${CLIENT_BIN} plan <path> [options] <goal>     Have an agent plan a team file for the project with AI
+      --name <name>               name of the new team file (default: team)
+      --agent <agent>             the agent CLI that plans it (default: the "Planner agent" setting, else claude)
+      --model <model>             the planner's model (default: the "Planner model" setting, else the agent's own)
+      --language zh|zh-Hant|en    the language of the team file the planner writes
+      --wait [seconds]            wait until the planner finishes (default 300 s)
   ${CLIENT_BIN} start <path> [options] <request> Start a team session on the request; prints the lead's id
       --preset <name|id>          a preset team (from \`presets\`), in this project or any other
       --team <name|file>          a team file of the project (name or .agents/teams/… path); a preset name works
                                   too when no team file has it. Default: the project's only team, else the
                                   "Default team" setting
-      --mode auto|team|delegation|none   this session's mode (default: the team's)
+      --mode auto|team|delegation|swarm|none   this session's mode (default: the team's)
       --language zh|zh-Hant|en    the agents' language (default: the team's, else Orca's)
       --worktree <name>           run in a new worktree of the project instead of <path> itself (recommended
                                   for bots and other agents: the work stays off the main checkout)
@@ -80,7 +86,7 @@ export const CLIENT_HELP = `${CLIENT_BIN}: run tasks with an Ensemble agent team
                                                  a brief waits for confirmation, or it needs a permission
   ${CLIENT_BIN} say <lead> <message>             Send the lead a message, as the person it works for
   ${CLIENT_BIN} confirm <lead>                   Confirm the brief and task plan waiting in team mode (as the panel's Confirm)
-  ${CLIENT_BIN} mode <lead> <auto|team|delegation|none>   Switch the session's mode (until auto has chosen)
+  ${CLIENT_BIN} mode <lead> <auto|team|delegation|swarm|none>   Switch the session's mode (until auto has chosen)
   ${CLIENT_BIN} report <lead|run> [--open]       The run: brief, tasks, members and their results; --open shows it in Orca
   ${CLIENT_BIN} end <lead>                       End the session and close active runs (agent tabs stay open)
   ${CLIENT_BIN} skill                            The how-to for an Orca bot, as a SKILL.md: keep it in the bot's
@@ -122,7 +128,7 @@ const presetLine = (preset: PresetEntry) => {
 };
 
 /** The session a lead id (or a unique prefix of one) names, among the plugin's sessions. */
-function pickLead(leads: LeadView[], given: string | undefined): LeadView | string {
+function pickLead(leads: LeadRow[], given: string | undefined): LeadRow | string {
   if (!given) return leads.filter((lead) => !lead.ended).length === 1 ? leads.find((lead) => !lead.ended)! : "Name the session: its lead id, from `orca-ensemble sessions`.";
   const exact = leads.find((lead) => lead.terminalId === given);
   if (exact) return exact;
@@ -159,7 +165,7 @@ function placeOf(projects: ProjectView[], workspaces: { id?: string; path: strin
   return { project, path: workspace ? normalized(workspace.path) : project.path, ...(workspace?.id ? { workspaceId: workspace.id } : {}) };
 }
 
-function sessionLines(lead: LeadView): string[] {
+function sessionLines(lead: LeadRow): string[] {
   const run = lead.run;
   return [
     `${lead.terminalId}  ${lead.teamTitle} · ${lead.effective}${lead.locked ? " (locked)" : ""} · ${lead.ended ? "ended" : lead.state} · ${lead.path}`,
@@ -168,7 +174,7 @@ function sessionLines(lead: LeadView): string[] {
   ].filter((line): line is string => !!line);
 }
 
-function briefLines(lead: LeadView): string[] {
+function briefLines(lead: LeadRow): string[] {
   const pending = lead.pendingBrief;
   if (!pending) return [];
   const { brief } = pending;
@@ -185,7 +191,7 @@ function briefLines(lead: LeadView): string[] {
   ];
 }
 
-function statusLines(lead: LeadView, reply: string | null): string[] {
+function statusLines(lead: LeadRow, reply: string | null): string[] {
   return [
     ...sessionLines(lead),
     lead.members.length ? `Members: ${lead.members.map((member) => `${member.title} (${member.agent}${member.model ? `/${member.model}` : ""}, ${member.state})`).join("; ")}` : "Members: none started yet",
@@ -218,6 +224,8 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
 
   const leads = async () => (await api.state()).leads;
   const lead = async (given: string | undefined) => pickLead(await leads(), given);
+  /** The session in full: `state` lists leads without their team's roles and, mostly, without their run (#58). */
+  const full = async (row: LeadRow): Promise<LeadRow> => (await api.session({ terminalId: row.terminalId }).catch(() => null)) ?? row;
 
   /** Waits until the lead stops working: it replied, a brief waits, or it is blocked; or the time runs out. */
   const waitFor = async (terminalId: string, seconds: number) => {
@@ -303,7 +311,8 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
     case "sessions": {
       const list = await leads();
       const shown = flags.all ? list : list.filter((entry) => !entry.ended);
-      return ok(shown.length ? shown.flatMap(sessionLines) : ["No team sessions. Start one with `orca-ensemble start <path> <request>`."], { sessions: shown });
+      const views = await Promise.all(shown.map(full));
+      return ok(views.length ? views.flatMap(sessionLines) : ["No team sessions. Start one with `orca-ensemble start <path> <request>`."], { sessions: views });
     }
 
     case "start": {
@@ -363,11 +372,47 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
       return ok([...head, `Next: \`${CLIENT_BIN} wait ${started.terminalId}\``], { started });
     }
 
+    case "plan": {
+      const [where, ...rest] = words;
+      const goal = rest.join(" ").trim();
+      if (!where || !goal) return fail(`Usage: ${CLIENT_BIN} plan <project or workspace path> [--name <name>] [--agent <agent>] [--model <model>] <goal>`);
+      const state = await api.state();
+      const place = placeOf(state.projects, await deps.workspaces().catch(() => []), where);
+      if (!place) return fail(`Orca has no project at ${where}. Add the folder to Orca first; \`orca-ensemble projects\` lists them.`);
+      const language = text(flags.language);
+      if (language && !isPromptLanguage(language)) return fail("--language takes zh, zh-Hant or en.");
+      const agent = text(flags.agent);
+      const model = text(flags.model);
+      const name = text(flags.name) ?? "team";
+      const started = await api.planTeam({
+        root: place.path,
+        workspaceId: place.workspaceId ?? null,
+        goal,
+        name,
+        ...(language ? { language: language as PromptLanguage } : {}),
+        ...(agent ? { agent } : {}),
+        ...(model ? { model } : {}),
+      });
+      const head = `Planning ${started.file} in ${place.path}${agent ? ` with ${agent}${model ? `/${model}` : ""}` : ""}.`;
+      if (!flags.wait) return ok([head, `Check the Teams tab in Orca for the result, or run \`${CLIENT_BIN} plan\` again with --wait.`], { planner: started });
+      const seconds = Math.min(Math.max(Number(text(flags.wait) ?? 300) || 300, 5), 3600);
+      const deadline = now() + seconds * 1000;
+      for (;;) {
+        const job = (await api.state()).planners.find((entry) => entry.terminalId === started.terminalId);
+        if (!job) return fail(`The planner job for ${started.file} is gone.`);
+        if (job.status === "done") return ok([head, `${started.file} is ready. Open it from the Teams tab in Orca.`], { planner: job, file: started.file });
+        if (job.status === "failed") return fail(`${started.file} has problems: ${job.errors.join("; ") || "the planner failed"}.`);
+        if (now() >= deadline) return ok([head, `Still planning after ${seconds} s: the planner keeps working in Orca; check the Teams tab.`], { planner: job, file: started.file });
+        await sleep(2000);
+      }
+    }
+
     case "status": {
       const found = await lead(words[0]);
       if (typeof found === "string") return fail(found);
+      const view = await full(found);
       const reply = await deps.lastReply(found.terminalId).catch(() => null);
-      return ok(statusLines(found, reply), { session: found, lastReply: reply });
+      return ok(statusLines(view, reply), { session: view, lastReply: reply });
     }
 
     case "wait": {
@@ -409,7 +454,7 @@ export async function handleClient(request: ShimRequest, deps: ClientDeps): Prom
       const given = words[0];
       const list = await leads();
       const found = given ? pickLead(list, given) : pickLead(list, undefined);
-      const runId = typeof found === "string" ? given : found.run?.id;
+      const runId = typeof found === "string" ? given : found.latestRun?.id;
       if (!runId) return fail(typeof found === "string" ? found : "That session has no run yet.");
       const run = await api.runDetail({ runId });
       if (!run) return fail(typeof found === "string" ? found : `No run ${runId}.`);

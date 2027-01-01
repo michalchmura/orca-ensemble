@@ -25,26 +25,34 @@ const lead = (over: Partial<LeadView> = {}): LeadView => ({
   members: [],
   pendingBrief: null,
   run: null,
+  latestRun: null,
   runCount: 0,
   ...over,
 });
 
 const project: ProjectView = { id: "p1", name: "app", path: "/code/app", kind: "git", hostId: "local", teams: [{ file: ".agents/teams/web.team.json", title: "web", errors: [], mode: "auto" }, { file: ".agents/teams/docs.team.json", title: "docs", errors: [], mode: "delegation" }] };
 
-function harness(options: { leads?: LeadView[]; projects?: ProjectView[]; states?: string[]; session?: (calls: number) => LeadView | null; members?: { state: string; collected: boolean }[][] } = {}) {
+function harness(options: { leads?: LeadView[]; projects?: ProjectView[]; states?: string[]; session?: (calls: number) => LeadView | null; members?: { state: string; collected: boolean }[][]; planners?: { terminalId: string; file: string; goal: string; status: "planning" | "done" | "failed"; errors: string[]; startedAt: string }[][] } = {}) {
   const started: StartInput[] = [];
+  const planned: Record<string, unknown>[] = [];
   const sent: [string, string][] = [];
   let clock = 0;
   let stateCalls = 0;
   let sessionCalls = 0;
   let detailCalls = 0;
+  let plannerCalls = 0;
   const states = options.states ?? [];
+  const planners = options.planners ?? [];
   const api = {
-    state: async () => ({ leads: options.leads ?? [], projects: options.projects ?? [project], presets: [
+    state: async () => ({ leads: options.leads ?? [], projects: options.projects ?? [project], planners: planners[Math.min(plannerCalls++, planners.length - 1)] ?? [], presets: [
       { id: "p-9", team: { ...team, name: "Fast pair", candidates: [{ name: "", agent: "codex", model: "gpt-5.5", notes: "" }] }, updatedAt: "" },
       { id: "p-7", team: { ...team, name: "Fast review", mode: "delegation" }, updatedAt: "" },
       { id: "p-5", team: { ...team, name: "web" }, updatedAt: "" },
-    ], settings: { language: "auto", directive: true, defaultTeam: "" } }),
+    ], settings: { language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false } }),
+    planTeam: async (input: Record<string, unknown>) => {
+      planned.push(input);
+      return { terminalId: "term_plan1", file: `.agents/teams/${String(input.name ?? "team")}.team.json` };
+    },
     start: async (input: StartInput) => {
       started.push(input);
       return { terminalId: "term_new", workspaceId: "w1", path: input.workspacePath ?? "/wt/new" };
@@ -52,7 +60,11 @@ function harness(options: { leads?: LeadView[]; projects?: ProjectView[]; states
     session: async () => (options.session ? options.session(sessionCalls++) : (options.leads ?? [])[0] ?? null),
     confirmBrief: async () => ({ ok: true, notified: true }),
     setMode: async () => ({ ok: true }),
-    runDetail: async () => (options.members ? { members: options.members[Math.min(detailCalls++, options.members.length - 1)]!.map((member, index) => ({ ...member, title: `m${index}`, retired: false })) } : null),
+    runDetail: async () => {
+      if (!options.members) return null;
+      const members = options.members[Math.min(detailCalls++, options.members.length - 1)]!.map((member, index) => ({ ...member, title: `m${index}`, retired: false }));
+      return { id: "R1", title: "Run", mode: "team", status: "active", round: 1, rounds: 1, reason: "", brief: null, batches: [], tasks: [], members } as never;
+    },
     openReport: async () => ({ ok: true }),
     endSession: async () => ({ ok: true }),
   } as unknown as Api;
@@ -68,8 +80,33 @@ function harness(options: { leads?: LeadView[]; projects?: ProjectView[]; states
     now: () => clock,
   };
   const run = (command: string, ...args: string[]) => handleClient({ command, input: { args }, terminalId: null, workspaceId: null, userDataPath: null, cwd: "/", client: true }, deps);
-  return { run, started, sent };
+  return { run, started, sent, planned };
 }
+
+describe("planning a team with AI (#69)", () => {
+  it("plans in the project the path is in, forwarding the agent, model, name and language", async () => {
+    const { run, planned } = harness();
+    expect((await run("help")).text).toContain("plan <path>");
+    const answer = await run("plan", "/code/app", "--name", "docs", "--agent", "codex", "--model", "gpt-5.5", "--language", "zh-Hant", "Plan", "the", "docs", "team");
+    expect(answer.isError).toBe(false);
+    expect(answer.text).toContain("Planning .agents/teams/docs.team.json in /code/app with codex/gpt-5.5.");
+    expect(planned).toEqual([{ root: "/code/app", workspaceId: null, goal: "Plan the docs team", name: "docs", language: "zh-Hant", agent: "codex", model: "gpt-5.5" }]);
+  });
+
+  it("needs a path and a goal, and waits for the planner with --wait", async () => {
+    const { run } = harness();
+    expect((await run("plan", "/code/app")).isError).toBe(true);
+    const job = { terminalId: "term_plan1", file: ".agents/teams/team.team.json", goal: "g", status: "planning" as const, errors: [], startedAt: "2026-12-26T00:00:00Z" };
+    const { run: waiting } = harness({ planners: [[job], [{ ...job, status: "done" }]] });
+    const answer = await waiting("plan", "/code/app", "--wait", "30", "A", "team");
+    expect(answer.isError).toBe(false);
+    expect(answer.text).toContain(".agents/teams/team.team.json is ready.");
+    const { run: failing } = harness({ planners: [[{ ...job, status: "failed", errors: ["not valid JSON"] }]] });
+    const failed = await failing("plan", "/code/app", "--wait", "30", "A", "team");
+    expect(failed.isError).toBe(true);
+    expect(failed.text).toContain("not valid JSON");
+  });
+});
 
 describe("orca-ensemble's arguments", () => {
   it("takes values only for flags that have them, so a switch never swallows the request", () => {
@@ -222,6 +259,24 @@ describe("talking to a session", () => {
     expect((await run("projects")).text).toContain("team docs (.agents/teams/docs.team.json) · delegation");
     expect((await run("help")).text).toContain("orca-ensemble start <path>");
     expect((await run("nonsense")).isError).toBe(true);
+  });
+
+  it("reads an ended session's finished run through session, since the state listing leaves it out (#58)", async () => {
+    const finished = { id: "R00000001", title: "Done", mode: "team", status: "closed", round: 1, rounds: 1 } as LeadView["run"];
+    const ended = lead({ ended: true, run: null, latestRun: { id: "R00000001", status: "closed", updatedAt: "2026-11-30T00:00:00Z" }, runCount: 1 });
+    const { run } = harness({ leads: [ended], session: () => ({ ...ended, run: finished }), members: [[]] });
+    expect((await run("status", "term_abc123")).text).toContain("run R00000001: Done");
+    const report = await run("report", "term_abc123");
+    expect(report.isError).toBe(false);
+    expect(report.text).toContain("Run R1: Run");
+    expect((await run("sessions", "--all")).text).toContain("run R00000001: Done");
+  });
+
+  it("names an open session's closed run too, not \"no run yet\" (#58)", async () => {
+    const finished = { id: "R00000001", title: "Done", mode: "team", status: "closed", round: 1, rounds: 1 } as LeadView["run"];
+    const open = lead({ run: null, latestRun: { id: "R00000001", status: "closed", updatedAt: "2026-11-30T00:00:00Z" }, runCount: 1 });
+    const { run } = harness({ leads: [open], session: () => ({ ...open, run: finished }) });
+    expect((await run("sessions")).text).toContain("run R00000001: Done");
   });
 });
 

@@ -169,7 +169,7 @@ describe("workspace selectors", () => {
     const adapter = new RecordingOrca(worker);
     const store = new Store(join(root, ".data"));
     await store.load();
-    const api = createApi({ adapter, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
+    const api = createApi({ adapter, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
     const id = folderId(root);
     const started = await api.start({ workspaceId: id, workspacePath: root, team: { kind: "inline", team: team.team }, request: "go" });
     expect(adapter.launched[0]).toEqual({ path: root, workspaceId: id });

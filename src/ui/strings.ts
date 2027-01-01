@@ -33,6 +33,17 @@ export const STRINGS = {
    "presetUpdated": "Preset saved.",
    "presetUpdateFailed": "Could not save the preset: {{error}}",
    "presetFooter": "Edits save to the preset as you type. ⌘S saves it now, ⌘Z undoes in this editor.",
+   "overrideKind": "Temporary",
+   "overrideBadge": "This run only",
+   "overrideBanner": "Temporary override: changes apply only to this session and will not modify the original file or preset.",
+   "overrideInvalid_one": "{{count}} problem — fix it before applying.",
+   "overrideInvalid_other": "{{count}} problems — fix them before applying.",
+   "overrideReset": "Reset to default",
+   "overrideResetHint": "Discard temporary changes and restore the original template",
+   "overrideApply": "Apply & back",
+   "overrideApplyHint": "Use these temporary settings for this session only",
+   "overrideFooter": "Changes stay in memory for this session only and are never saved to the original file or preset. ⌘Z undoes in this editor.",
+   "backToStart": "Back to Start",
    "backToTeams": "Back to teams",
    "close": "Close",
    "cancel": "Cancel",
@@ -216,6 +227,7 @@ export const STRINGS = {
    "pillDelegation": "Mode: Delegation",
    "pillTitle": "Collaboration mode of this session",
    "fromFile": "(team file)",
+   "followConfig": "Follow config",
    "switchFailed": "Could not switch the mode: {{error}}"
   },
   "session": {
@@ -286,6 +298,27 @@ export const STRINGS = {
    "history": "History",
    "allTitle": "All data flow",
    "filterAll": "All",
+   "view": {
+    "label": "Diagram view",
+    "flow": "Data flow",
+    "sequence": "Sequence",
+    "tree": "Tree"
+   },
+   "sequence": {
+    "title": "Sequence diagram",
+    "hint": "Every flow from top to bottom in time order: who wrote into which part and what it handed to whom. Tap a name to focus its agent or open its part.",
+    "what": "Event",
+    "none": "No events yet."
+   },
+   "tree": {
+    "title": "Tree diagram",
+    "hint": "How the run branches: the orchestrator, its members, and the work each one holds. Tap a node to open it.",
+    "goal": "Goal → {{to}}",
+    "pass": "{{from}} → {{to}}",
+    "return": "{{from}} → {{to}}",
+    "summary": "Summary",
+    "none": "No members or work yet."
+   },
    "component": {
     "brief": "Brief",
     "tasks": "Task board",
@@ -559,6 +592,9 @@ export const STRINGS = {
    "members": "Members",
    "noMembers": "No members started yet.",
    "focus": "Show terminal",
+   "focusChat": "Orca doesn't let a plugin switch to a chat. Its workspace is open: pick “{{name}}” in the tab bar.",
+   "focusChatUnnamed": "Orca doesn't let a plugin switch to a chat. Its workspace is open: pick the chat in the tab bar.",
+   "focusFailed": "Orca could not show it: {{error}}",
    "openReport": "Open full report",
    "runs": "Runs ({{count}})",
    "state": {
@@ -580,6 +616,11 @@ export const STRINGS = {
     "title": "Start a team session",
     "team": "Team",
     "noTeams": "This project has no team yet. Create one in Teams, or start from a preset.",
+    "overrideCustomize": "Customize for this run",
+    "overrideTag": "Modified",
+    "overrideActive": "Modified · this run only",
+    "overrideEdit": "Edit",
+    "overrideReset": "Reset",
     "fromFile": "Project teams",
     "fromPreset": "Presets",
     "where": "Where",
@@ -633,6 +674,7 @@ export const STRINGS = {
     "planning": "Planning {{file}}…",
     "planned": "{{file}} is ready",
     "planFailed": "{{file}} has problems",
+    "dismiss": "Dismiss this planner job",
     "create": "Create"
    },
    "localOnly": "Ensemble supports local workspaces only. This workspace is on a remote host; SSH and remote Orca servers are not supported yet.",
@@ -700,6 +742,17 @@ export const STRINGS = {
    "presetUpdated": "预设已保存。",
    "presetUpdateFailed": "保存预设失败：{{error}}",
    "presetFooter": "编辑会实时保存到预设。⌘S 立即保存，⌘Z 在本编辑器内撤销。",
+   "overrideKind": "临时修改",
+   "overrideBadge": "仅本次生效",
+   "overrideBanner": "仅本次生效，不修改原模板或预设。",
+   "overrideInvalid_one": "有 {{count}} 个问题，请先修正后再应用。",
+   "overrideInvalid_other": "有 {{count}} 个问题，请先修正后再应用。",
+   "overrideReset": "还原默认",
+   "overrideResetHint": "丢弃临时修改，还原为原模板",
+   "overrideApply": "应用并返回",
+   "overrideApplyHint": "仅对本次启动使用这些临时修改",
+   "overrideFooter": "修改仅保存在内存中，不会写入原文件或预设。⌘Z 在本编辑器内撤销。",
+   "backToStart": "返回开始页",
    "backToTeams": "返回团队列表",
    "close": "关闭",
    "cancel": "取消",
@@ -881,6 +934,7 @@ export const STRINGS = {
    "pillDelegation": "模式：委派",
    "pillTitle": "本会话的协作模式",
    "fromFile": "（团队文件）",
+   "followConfig": "跟随配置",
    "switchFailed": "切换模式失败：{{error}}"
   },
   "session": {
@@ -951,6 +1005,27 @@ export const STRINGS = {
    "history": "历史",
    "allTitle": "全部数据流",
    "filterAll": "全部",
+   "view": {
+    "label": "图示视图",
+    "flow": "数据流",
+    "sequence": "时序图",
+    "tree": "树状图"
+   },
+   "sequence": {
+    "title": "时序图",
+    "hint": "按时间从上到下排列每一次数据流动：谁写入了哪个组件，组件又把内容交给了谁。点击名字可定位智能体或打开组件。",
+    "what": "事件",
+    "none": "还没有事件。"
+   },
+   "tree": {
+    "title": "树状图",
+    "hint": "运行的层级结构：协调器、成员，以及各自负责的工作。点击节点可打开对应内容。",
+    "goal": "目标 → {{to}}",
+    "pass": "{{from}} → {{to}}",
+    "return": "{{from}} → {{to}}",
+    "summary": "汇总",
+    "none": "还没有成员或任务。"
+   },
    "component": {
     "brief": "需求简报",
     "tasks": "共享任务板",
@@ -1223,6 +1298,9 @@ export const STRINGS = {
    "members": "成员",
    "noMembers": "还没有启动成员。",
    "focus": "查看终端",
+   "focusChat": "Orca 不支持插件直接切换到聊天标签页。已打开它所在的工作区，请在标签栏里选择“{{name}}”。",
+   "focusChatUnnamed": "Orca 不支持插件直接切换到聊天标签页。已打开它所在的工作区，请在标签栏里选择这个聊天。",
+   "focusFailed": "Orca 无法显示它：{{error}}",
    "openReport": "打开完整报告",
    "runs": "运行（{{count}}）",
    "state": {
@@ -1244,6 +1322,11 @@ export const STRINGS = {
     "title": "开始团队会话",
     "team": "团队",
     "noTeams": "这个项目还没有团队。在「团队」里新建一个，或从预设开始。",
+    "overrideCustomize": "临时修改本次配置",
+    "overrideTag": "已临时修改",
+    "overrideActive": "已临时修改 · 仅本次生效",
+    "overrideEdit": "编辑",
+    "overrideReset": "还原默认",
     "fromFile": "项目团队",
     "fromPreset": "预设",
     "where": "在哪里",
@@ -1297,6 +1380,7 @@ export const STRINGS = {
     "planning": "正在规划 {{file}}…",
     "planned": "{{file}} 已生成",
     "planFailed": "{{file}} 有问题",
+    "dismiss": "关闭此规划任务",
     "create": "创建"
    },
    "localOnly": "Ensemble 目前只支持本地工作区。这个工作区在远程主机上，暂不支持 SSH 和远程 Orca 服务器。",
@@ -1364,6 +1448,17 @@ export const STRINGS = {
    "presetUpdated": "預設組態已儲存。",
    "presetUpdateFailed": "儲存預設組態失敗：{{error}}",
    "presetFooter": "編輯會即時儲存到預設組態。⌘S 立即儲存，⌘Z 在本編輯器內復原。",
+   "overrideKind": "臨時修改",
+   "overrideBadge": "僅本次生效",
+   "overrideBanner": "僅本次生效，不修改原範本或預設組態。",
+   "overrideInvalid_one": "有 {{count}} 個問題，請先修正後再套用。",
+   "overrideInvalid_other": "有 {{count}} 個問題，請先修正後再套用。",
+   "overrideReset": "還原預設",
+   "overrideResetHint": "捨棄臨時修改，還原為原範本",
+   "overrideApply": "套用並返回",
+   "overrideApplyHint": "僅對本次啟動使用這些臨時修改",
+   "overrideFooter": "修改僅保存在記憶體中，不會寫入原檔案或預設組態。⌘Z 在本編輯器內復原。",
+   "backToStart": "返回開始頁",
    "backToTeams": "返回團隊清單",
    "close": "關閉",
    "cancel": "取消",
@@ -1547,6 +1642,7 @@ export const STRINGS = {
    "pillDelegation": "模式：委派",
    "pillTitle": "本工作階段的協作模式",
    "fromFile": "（團隊檔案）",
+   "followConfig": "跟隨設定",
    "switchFailed": "切換模式失敗：{{error}}"
   },
   "session": {
@@ -1617,6 +1713,27 @@ export const STRINGS = {
    "history": "歷史",
    "allTitle": "全部資料流",
    "filterAll": "全部",
+   "view": {
+    "label": "圖示檢視",
+    "flow": "資料流",
+    "sequence": "時序圖",
+    "tree": "樹狀圖"
+   },
+   "sequence": {
+    "title": "時序圖",
+    "hint": "依時間由上到下排列每一次資料流動：誰寫入了哪個元件，元件又把內容交給了誰。點擊名稱可定位代理或開啟元件。",
+    "what": "事件",
+    "none": "還沒有事件。"
+   },
+   "tree": {
+    "title": "樹狀圖",
+    "hint": "執行的層級結構：協調者、成員，以及各自負責的工作。點擊節點可開啟對應內容。",
+    "goal": "目標 → {{to}}",
+    "pass": "{{from}} → {{to}}",
+    "return": "{{from}} → {{to}}",
+    "summary": "彙整",
+    "none": "還沒有成員或任務。"
+   },
    "component": {
     "brief": "需求簡報",
     "tasks": "共享任務看板",
@@ -1890,6 +2007,9 @@ export const STRINGS = {
    "members": "成員",
    "noMembers": "還沒有啟動成員。",
    "focus": "檢視終端機",
+   "focusChat": "Orca 不支援外掛直接切換到聊天分頁。已開啟它所在的工作區，請在分頁列選擇「{{name}}」。",
+   "focusChatUnnamed": "Orca 不支援外掛直接切換到聊天分頁。已開啟它所在的工作區，請在分頁列選擇這個聊天。",
+   "focusFailed": "Orca 無法顯示它：{{error}}",
    "openReport": "開啟完整報告",
    "runs": "執行（{{count}}）",
    "state": {
@@ -1911,6 +2031,11 @@ export const STRINGS = {
     "title": "開始團隊工作階段",
     "team": "團隊",
     "noTeams": "這個專案還沒有團隊。在「團隊」裡新增一個，或從預設組態開始。",
+    "overrideCustomize": "臨時修改本次設定",
+    "overrideTag": "已臨時修改",
+    "overrideActive": "已臨時修改 · 僅本次生效",
+    "overrideEdit": "編輯",
+    "overrideReset": "還原預設",
     "fromFile": "專案團隊",
     "fromPreset": "預設組態",
     "where": "在哪裡",
@@ -1964,6 +2089,7 @@ export const STRINGS = {
     "planning": "正在規劃 {{file}}…",
     "planned": "{{file}} 已生成",
     "planFailed": "{{file}} 有問題",
+    "dismiss": "關閉此規劃任務",
     "create": "建立"
    },
    "localOnly": "Ensemble 目前只支援本機工作區。這個工作區在遠端主機上，暫不支援 SSH 和遠端 Orca 伺服器。",

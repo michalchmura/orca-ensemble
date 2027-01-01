@@ -29,12 +29,12 @@ export interface RunView {
   updatedAt: string;
   brief: { title: string; goal: string; acceptance: string[] } | null;
   members: { role: string; agentId: string; title: string; state: "working" | "done" | "attention" | "failed"; task: string; retired: boolean; agent: string | null; model: string | null }[];
-  tasks: { id: string; title: string; role: string | null; state: "todo" | "doing" | "done" | "dropped"; ownerTitle: string | null; waitingOn: string[]; plan: "pending" | "approved" | "rejected" | null; sentBack: boolean }[];
+  tasks: { id: string; title: string; role: string | null; state: "todo" | "doing" | "done" | "dropped"; owner: string | null; ownerTitle: string | null; waitingOn: string[]; plan: "pending" | "approved" | "rejected" | null; sentBack: boolean }[];
   posts: { seq: number; round: number; author: string; kind: string; text: string; to: string[]; at: string }[];
   postCount: number;
   claims: { role: string; path: string }[];
   events: RunEvent[];
-  batches: { round: number; title: string; packets: number; warnings: number; followUp: boolean; summarized: boolean }[];
+  batches: { round: number; title: string; packets: number; taskIds: string[]; warnings: number; followUp: boolean; summarized: boolean }[];
   /** Swarm runs: each handoff between agents (the goal, a pass between members, a result back, the lead's summary). */
   handoffs: { seq: number; at: string; from: string; to: string; taskId: string | null; kind: "goal" | "pass" | "return" | "summary"; context: string }[];
 }
@@ -96,8 +96,16 @@ export interface LeadView {
   members: { terminalId: string; role: string; title: string; agent: string; model?: string; state: string }[];
   pendingBrief: PendingBriefView | null;
   run: RunView | null;
+  /** Which run `run` is, also where the state listing left `run` out: `session` returns it. */
+  latestRun: { id: string; status: "active" | "closed"; updatedAt: string } | null;
   runCount: number;
 }
+
+/**
+ * A lead session as `state` lists it, small enough for up to 40 of them in one reply: of the team only what the panel
+ * shows, and `run` only while it is active and the reply has room for it.
+ */
+export type LeadRow = Omit<LeadView, "team"> & { team: Pick<Team, "lead" | "preset"> };
 
 export interface ProjectView {
   id: string;
@@ -119,12 +127,12 @@ export interface WorkspaceAgentView {
 export interface AppState {
   /** The focused workspace, with its agents. */
   focused: { workspaceId: string | null; name: string; branch: string; path: string | null; projectId: string | null; projectPath: string | null; projectName: string | null; projectKind: "git" | "folder" | null; /** The host the workspace is on when it is not the plugin's own (`ssh:…`, `runtime:…`): teams can't run there. */ hostId?: string | null; /** The paired Orca server it is on, its id there when the server listed it, and the command that shows Ensemble's panel there. */ server?: { id: string; name: string; worktreeId: string | null; command: string } | null; /** Paired servers that didn't answer when nothing showed where the workspace is. */ silent?: string[]; /** What the focus is: a workspace with a folder Ensemble can use, a bot's chat (its home holds notes only), or a workspace whose folder Orca doesn't tell this plugin (another computer's, or hidden). Teams start and are edited only for `workspace`. */ place?: "workspace" | "bot" | "unknown"; /** The bot whose chat is focused; `on` names the paired computer it runs on, null for this one or unknown. */ bot?: { name: string; on: string | null } | null; agents: WorkspaceAgentView[] } | null;
-  leads: LeadView[];
+  leads: LeadRow[];
   /** Planner agents writing team files in the focused checkout, newest first. */
   planners: { terminalId: string; file: string; goal: string; status: "planning" | "done" | "failed"; errors: string[]; startedAt: string }[];
   projects: ProjectView[];
   presets: Preset[];
-  settings: { language: "auto" | PromptLanguage; directive: boolean; defaultTeam: string };
+  settings: { language: "auto" | PromptLanguage; directive: boolean; defaultTeam: string; plannerAgent: string; plannerModel: string; runTitleInTabs: boolean };
   locale: string;
   /** The machine's name when a headless Orca server hosts this worker: nothing has the focus there, and it has no editors. */
   server?: string | null;

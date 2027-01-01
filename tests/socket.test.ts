@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { currentFile, rootKey, socketOwner, socketPath } from "../src/shared/paths";
+import { connectionDenied, currentFile, rootKey, socketOwner, socketPath } from "../src/shared/paths";
 import { privateSocketFolder } from "../src/worker/listen";
 
 const uid = process.getuid?.();
@@ -39,6 +39,12 @@ describe("where the socket is", () => {
     expect(socketPath("/plugins/ensemble", "linux", "/home/me", 501)).toBe(`/home/me/.orca-ensemble/${key}.sock`);
     expect(socketPath("/plugins/ensemble", "linux", `/home/${"x".repeat(90)}`, 501)).toBe(`/tmp/orca-ensemble-501/${key}.sock`);
     expect(socketPath("/plugins/ensemble", "win32", "C:\\Users\\me")).toBe(`\\\\.\\pipe\\orca-ensemble-${key}`);
+  });
+});
+
+describe("a refused connection", () => {
+  it("is EPERM or EACCES, not a socket nobody serves", () => {
+    expect(["EPERM", "EACCES", "ENOENT", "ECONNREFUSED", undefined].map((code) => connectionDenied({ code }))).toEqual([true, true, false, false, false]);
   });
 });
 
@@ -112,6 +118,43 @@ describe.skipIf(uid === undefined)("the commands", () => {
     const none = await run(["status", "{}"], { HOME: home, ORCA_TERMINAL_HANDLE: "term_x", AGENT_TEAM_SOCKET: join(base, "gone.sock") });
     expect(none.code).toBe(2);
     expect(none.err).toContain("not running in Orca");
+  }, 60_000);
+
+  // A sandbox (Codex's, on macOS) answers a connection with EPERM; a socket without write permission gives EACCES (#62).
+  it.skipIf(uid === 0)("say that the shell may not connect, not that the plugin isn't running", async () => {
+    const root = join(base, "plugin");
+    const home = join(base, "home");
+    mkdirSync(home);
+    const team = await command("agent-team", root);
+    const client = await command("orca-ensemble", root);
+    const own = socketPath(root, process.platform, home);
+    expect(privateSocketFolder(own, uid, home)).toBeNull();
+    const server = await serve(own);
+    try {
+      chmodSync(own, 0);
+      // `status` is tried again when the plugin is away; a refusal is not.
+      const started = Date.now();
+      const status = await team(["status", "{}"], { HOME: home, ORCA_TERMINAL_HANDLE: "term_x", AGENT_TEAM_SOCKET: join(base, "gone.sock") });
+      expect(Date.now() - started).toBeLessThan(5000);
+      expect(status.code).toBe(2);
+      expect(status.err).toContain("not allowed to connect to the Ensemble plugin (EACCES");
+      expect(status.err).not.toContain("not running");
+      const sessions = await client(["sessions", "--json"], { HOME: home });
+      expect(sessions.code).toBe(2);
+      expect(JSON.parse(sessions.err)).toEqual({ ok: false, error: expect.stringContaining("orca-ensemble: this shell is not allowed to connect") });
+      // Another socket that answers still wins.
+      const named = join(base, "named.sock");
+      const other = await serve(named);
+      mkdirSync(join(home, ".orca-ensemble"), { recursive: true });
+      writeFileSync(currentFile(home), JSON.stringify({ socket: named }));
+      try {
+        expect(await team(["status", "{}"], { HOME: home, ORCA_TERMINAL_HANDLE: "term_x" })).toMatchObject({ code: 0, out: "pong\n" });
+      } finally {
+        other.close();
+      }
+    } finally {
+      server.close();
+    }
   }, 60_000);
 
   it("agent-team reaches the running plugin when an update moved it to another folder", async () => {

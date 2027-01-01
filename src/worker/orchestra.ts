@@ -3,6 +3,11 @@
 // the dispatch's state, and wakes the lead when a worker reports `worker_done`. The plugin keeps the team's own model
 // on top: the brief, the task board, file claims, review rounds and the data flow.
 //
+// Delegation and swarm use it: in delegation every delegated task is one task and one dispatch; in swarm every handoff
+// is one task and one dispatch — the goal to the entry member, each pass to its receiver — and the member hands the
+// work on with Orca's `handoff` mail (which wakes the receiver and tells the lead nothing), while the final result goes
+// to the lead as the member's `worker_done`. Team members work many turns and stay the plugin's own.
+//
 // A dispatch is `ctx_…`. `worker-show` is the read side: it says succeeded/failed/running and the last activity. The
 // lead alone consumes Orca's mail (`check`), so the plugin only ever reads with `worker-show` and never steals it.
 import type { OrcaAdapter } from "./adapter";
@@ -154,6 +159,24 @@ export class Orchestra {
       return { dispatchId, taskId, runId: input.runId, state: "unsupervised" };
     } catch {
       return null;
+    }
+  }
+
+  /**
+   * A member's own handoff: sent from the member's shell (only there does Orca take a worker's mail), when its
+   * `agent-team handoff` call is being handled. Orca queues it for the receiver's dispatch and wakes the receiver's
+   * agent; the lead hears nothing of it (only a result's `worker_done` reaches the lead). False when the member isn't
+   * the caller, or Orca refused it.
+   */
+  async handoff(member: string, dispatchId: string, subject: string, body: string): Promise<boolean> {
+    if (!this.enabled()) return false;
+    const caller = callerIs(member);
+    if (!caller) return false;
+    try {
+      await caller.exec(["orchestration", "send", "--type", "handoff", "--to", `dispatch:${dispatchId}`, "--subject", subject.slice(0, 200), "--body", body], 60_000);
+      return true;
+    } catch {
+      return false;
     }
   }
 

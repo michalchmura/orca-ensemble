@@ -53,6 +53,22 @@ export function socketOwner(path: string, uid: number | undefined = process.getu
   }
 }
 
+/**
+ * Whether a failed connection was refused to this process rather than unanswered: the plugin may well be running, but
+ * the sandbox of the agent whose shell this is keeps it from the socket (macOS and Linux sandboxes say EPERM or EACCES).
+ */
+export function connectionDenied(error: { code?: unknown } | null | undefined): boolean {
+  return error?.code === "EPERM" || error?.code === "EACCES";
+}
+
+/** What a command says when it may not connect to the plugin's socket (see connectionDenied), and what helps. */
+export function deniedMessage(command: string, code: string): string {
+  return (
+    `${command}: this shell is not allowed to connect to the Ensemble plugin (${code} on its socket), so nothing was sent. The plugin itself may be running. ` +
+    "The agent's sandbox is the likely cause: run this command outside the sandbox (ask the user to approve it), or start the agent with full access."
+  );
+}
+
 /** The file Orca ships its CLI as: a shell script on macOS and Linux, a native launcher on Windows. */
 export function orcaCliName(os: NodeJS.Platform = process.platform): string {
   return os === "win32" ? "orca.exe" : "orca";
