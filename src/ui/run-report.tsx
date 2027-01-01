@@ -5,12 +5,17 @@ import { useEffect, useMemo, useRef, useState, type CSSProperties } from "react"
 import { createRoot } from "react-dom/client";
 import { componentsOf } from "../shared/flow";
 import type { RunDetail } from "../shared/views";
+import { FocusNotice, focusAgent } from "./focus";
 import { t } from "./i18n";
 import { AgentAvatar, Badge, Button, Empty, Icon, Spinner, TONE, useNow } from "./kit";
-import { call, orca } from "./orca";
+import { orca } from "./orca";
 import { agoText, componentColor, durationText, EventRow, leadIdOf, liveText, memberTone, overviewOf, pageIcon, pageName, PartyTag, SectionTitle, timeText, tint, useWidth, type ComponentPage } from "./run/common";
 import { useRunDetail } from "./run/data";
 import { FlowDiagram } from "./run/diagram";
+import type { DiagramKind } from "./run/diagrams";
+import { SequenceDiagram } from "./run/sequence";
+import { DiagramSwitcher } from "./run/switcher";
+import { TreeDiagram } from "./run/tree";
 import { ComponentBody } from "./run/pages";
 
 /** The run id a report file names; null when the file names none. */
@@ -21,10 +26,6 @@ function runIdOf(text: string): string | null {
   } catch {
     return null;
   }
-}
-
-function focusAgent(terminalId: string) {
-  call("focus", { terminalId }).catch((error) => console.warn("[ensemble] focus failed", error));
 }
 
 function App() {
@@ -55,6 +56,7 @@ function Report({ runId }: { runId: string }) {
   const tabs = useRef<HTMLDivElement>(null);
   const width = useWidth(box);
   const [page, setPage] = useState<ComponentPage | null>(null);
+  const [diagram, setDiagram] = useState<DiagramKind>("flow");
   const [refreshing, setRefreshing] = useState(false);
   const view = useMemo(() => (run ? overviewOf(run) : null), [run]);
   const live = useMemo(() => Object.fromEntries((run?.members ?? []).map((member) => [member.agentId, member.live])), [run]);
@@ -99,27 +101,34 @@ function Report({ runId }: { runId: string }) {
       <Header run={run} now={now} leadId={leadId} refreshing={refreshing} loadedAt={loadedAt} onRefresh={doRefresh} />
       <Members run={run} />
       <section className="r-panel r-diagram-panel">
-        <FlowDiagram
-          run={view}
-          pending={null}
-          now={now}
-          live={live}
-          leadId={leadId}
-          selected={current}
-          onOpen={open}
-          onFocusAgent={focusAgent}
-          window={24}
-          aside={
-            <div className="r-aside-flows">
-              <SectionTitle icon="activity">{t("flow.recent")}</SectionTitle>
-              <div className="r-events">
-                {latest.map((event) => <EventRow key={event.seq} event={event} members={run.members} mode={run.mode} now={now} onOpen={() => open(event.component)} />)}
+        <DiagramSwitcher value={diagram} onChange={setDiagram} />
+        {diagram === "flow" ? (
+          <FlowDiagram
+            run={view}
+            pending={null}
+            now={now}
+            live={live}
+            leadId={leadId}
+            selected={current}
+            onOpen={open}
+            onFocusAgent={focusAgent}
+            window={24}
+            aside={
+              <div className="r-aside-flows">
+                <SectionTitle icon="activity">{t("flow.recent")}</SectionTitle>
+                <div className="r-events">
+                  {latest.map((event) => <EventRow key={event.seq} event={event} members={run.members} mode={run.mode} now={now} onOpen={() => open(event.component)} />)}
+                </div>
+                {!latest.length ? <div className="r-empty-line">{t("flow.none")}</div> : null}
+                {run.events.length > latest.length ? <button type="button" className="r-link" onClick={() => open("flow")}>{t("flow.viewAll", { count: run.events.length })} <Icon name="arrow-right" size={12} /></button> : null}
               </div>
-              {!latest.length ? <div className="r-empty-line">{t("flow.none")}</div> : null}
-              {run.events.length > latest.length ? <button type="button" className="r-link" onClick={() => open("flow")}>{t("flow.viewAll", { count: run.events.length })} <Icon name="arrow-right" size={12} /></button> : null}
-            </div>
-          }
-        />
+            }
+          />
+        ) : diagram === "sequence" ? (
+          <SequenceDiagram run={view} now={now} live={live} leadId={leadId} onOpen={open} onFocusAgent={focusAgent} />
+        ) : (
+          <TreeDiagram run={view} live={live} leadId={leadId} onOpen={open} onFocusAgent={focusAgent} />
+        )}
       </section>
       <nav ref={tabs} className="r-tabs" role="tablist">
         {pages.map((entry) => (
@@ -131,6 +140,7 @@ function Report({ runId }: { runId: string }) {
         ))}
       </nav>
       <ComponentBody run={run} page={current} now={now} wide={width >= 760} onFocusAgent={focusAgent} />
+      <FocusNotice />
     </div>
   );
 }

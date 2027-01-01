@@ -102,7 +102,7 @@ function MarkSvg({ mark, className }: { mark: Mark; className?: string }) {
 export function AgentAvatar({ agent, model, size = 26, className, title }: { agent: string; model?: string | null; size?: number; className?: string; title?: string }) {
   const model_ = modelMark(model, agent);
   return (
-    <span className={`agent-avatar${className ? ` ${className}` : ""}`} style={{ width: size, height: size, borderRadius: Math.round(size * 0.3) }} title={title}>
+    <span className={`agent-avatar${className ? ` ${className}` : ""}`} style={{ width: size, height: size, borderRadius: Math.round(size * 0.3), "--avatar-size": `${size}px` } as CSSProperties} title={title}>
       <MarkSvg mark={clientMark(agent)} className="agent-avatar-client" />
       {model_ ? <span className="agent-avatar-badge" aria-hidden><MarkSvg mark={model_} className="agent-avatar-model" /></span> : null}
     </span>

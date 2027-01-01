@@ -4,6 +4,10 @@ here=$(cd "$(dirname "$0")" && pwd -P)
 if command -v node >/dev/null 2>&1; then
   exec node "$here/../dist/orca-ensemble.cjs" "$@"
 elif [ -n "$AGENT_TEAM_NODE" ] && [ -x "$AGENT_TEAM_NODE" ]; then
+  case "$AGENT_TEAM_NODE" in
+    # The compiled runtime Orca ships is no Node: it runs a script only this way.
+    *[/\\]orca-runtime*) exec "$AGENT_TEAM_NODE" --orca-internal-child run-script "$here/../dist/orca-ensemble.cjs" "$@" ;;
+  esac
   ELECTRON_RUN_AS_NODE=1 exec "$AGENT_TEAM_NODE" "$here/../dist/orca-ensemble.cjs" "$@"
 else
   echo "orca-ensemble: no Node.js found to run the command." >&2

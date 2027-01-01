@@ -4,7 +4,7 @@
 import { realpathSync } from "node:fs";
 import { connect } from "node:net";
 import { dirname, join } from "node:path";
-import { runningSocket, socketOwner, socketPath } from "../shared/paths";
+import { connectionDenied, deniedMessage, runningSocket, socketOwner, socketPath } from "../shared/paths";
 
 function pluginRoot(): string | null {
   try {
@@ -26,17 +26,19 @@ function socketsOf(named: string | undefined): string[] {
 
 /**
  * Sends the request to the first of `paths` that is this user's socket and answers (another user's may stand where the
- * plugin's was, see socketOwner); "unreachable" when none does.
+ * plugin's was, see socketOwner); "unreachable" when none does, or `denied` when this shell may not connect to one.
  */
 async function reach(paths: readonly string[], request: unknown, timeoutMs: number): Promise<Awaited<ReturnType<typeof send>>> {
+  let denied: { denied: string } | null = null;
   for (const path of paths) {
     const owner = socketOwner(path);
     if (owner === "foreign") process.stderr.write(`orca-ensemble: ${path} belongs to another user; not using it.\n`);
     if (owner !== "own") continue;
     const answer = await send(path, request, timeoutMs);
-    if (answer !== "unreachable") return answer;
+    if (typeof answer === "object" && "denied" in answer) denied = answer;
+    else if (answer !== "unreachable") return answer;
   }
-  return "unreachable";
+  return denied ?? "unreachable";
 }
 
 function readStdin(): Promise<string> {
@@ -50,13 +52,13 @@ function readStdin(): Promise<string> {
   });
 }
 
-function send(path: string, request: unknown, timeoutMs: number): Promise<{ text: string; isError: boolean; data?: unknown } | "unreachable" | "dropped"> {
+function send(path: string, request: unknown, timeoutMs: number): Promise<{ text: string; isError: boolean; data?: unknown } | { denied: string } | "unreachable" | "dropped"> {
   return new Promise((resolve) => {
     const socket = connect(path);
     let buffer = "";
     let connected = false;
     let settled = false;
-    const finish = (value: { text: string; isError: boolean; data?: unknown } | "unreachable" | "dropped") => {
+    const finish = (value: Awaited<ReturnType<typeof send>>) => {
       if (settled) return;
       settled = true;
       socket.destroy();
@@ -78,7 +80,7 @@ function send(path: string, request: unknown, timeoutMs: number): Promise<{ text
         finish({ text: "The plugin sent an answer that is not JSON.", isError: true });
       }
     });
-    socket.on("error", () => finish(connected ? "dropped" : "unreachable"));
+    socket.on("error", (error: NodeJS.ErrnoException) => finish(connected ? "dropped" : connectionDenied(error) ? { denied: String(error.code) } : "unreachable"));
     socket.on("close", () => finish(connected ? "dropped" : "unreachable"));
   });
 }
@@ -117,6 +119,11 @@ async function main(): Promise<number> {
   const answer = await reach(paths, request, timeoutMs);
   if (answer === "unreachable") {
     const message = "orca-ensemble: Orca with the Ensemble plugin is not running (open Orca and enable the plugin in Settings → Plugins).";
+    process.stderr.write(json ? `${JSON.stringify({ ok: false, error: message })}\n` : `${message}\n`);
+    return 2;
+  }
+  if (typeof answer === "object" && "denied" in answer) {
+    const message = deniedMessage("orca-ensemble", answer.denied);
     process.stderr.write(json ? `${JSON.stringify({ ok: false, error: message })}\n` : `${message}\n`);
     return 2;
   }

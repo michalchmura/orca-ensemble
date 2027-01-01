@@ -221,6 +221,7 @@ function useModelChoices(agent: string): ModelEntry & { ask(): void } {
       return () => modelListeners.delete(listener);
     },
     () => modelVersion,
+    () => modelVersion,
   );
   useEffect(() => {
     if (name) loadModels(name);
@@ -256,6 +257,33 @@ function useAgentSuggestions(): readonly string[] {
     };
   }, []);
   return list;
+}
+
+/** The agent and model pickers alone, without effort or surface: the planner card in the panel reuses them. */
+export function AgentModelPicker({ agent, model, onChange }: { agent: string; model: string; onChange(agent: string, model: string): void }) {
+  const models = useModelChoices(agent);
+  const agentSuggestions = useAgentSuggestions();
+  const listed = models.choices?.models ?? [];
+  return (
+    <div className="te-runtime te-runtime-pair">
+      <Slot label={t("editor.runtime.agent")}>
+        <Combo label={t("editor.runtime.agent")} value={agent} suggestions={agentSuggestions} placeholder="claude" mono onChange={(value) => onChange(value, model)} />
+      </Slot>
+      <Slot label={t("editor.runtime.model")}>
+        <Combo
+          label={t("editor.runtime.model")}
+          value={model}
+          suggestions={listed.map((entry) => ({ value: entry.id, label: entry.label }))}
+          loading={models.loading}
+          note={modelNote(agent, models)}
+          onOpen={models.ask}
+          placeholder={t("editor.runtime.modelDefault")}
+          mono
+          onChange={(value) => onChange(agent, value)}
+        />
+      </Slot>
+    </div>
+  );
 }
 
 /** The agent CLI, model and effort an agent runs on, and for an agent Orca can open as a chat, chat or terminal. */

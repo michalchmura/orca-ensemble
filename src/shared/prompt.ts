@@ -1,6 +1,6 @@
 // What the plugin tells agents, in English (see prompt-zh.ts for Chinese). The lead and members reach the team through
 // the `agent-team` command the plugin puts on their PATH: `agent-team <command> '<json>'`, or the JSON on stdin.
-import { briefText, inboxText, stalledTasks, taskBoardText, taskReady, TO_ALL, type BoardPost, type BoardTask, type Brief, type Run, type RunMember } from "./collab";
+import { briefText, inboxText, runFinished, stalledHandoffs, stalledTasks, taskBoardText, taskReady, TO_ALL, type BoardPost, type BoardTask, type Brief, type Handoff, type Run, type RunMember } from "./collab";
 import { LEAD_TOOLS, MEMBER_TOOLS, MODE_SPECS, PLUGIN_MESSAGE_PREFIX, TEAM_BIN, type TeamMode } from "./modes";
 import { isWindowsPath } from "./paths";
 import { runtimeLabel, type Role, type Team } from "./team";
@@ -292,8 +292,29 @@ export function taskReminderPrompt(run: Run, tasks: readonly BoardTask[]): strin
   ].join("\n");
 }
 
-/** What the lead hears about tasks whose owners stopped without finishing them, and were reminded already; "" when none. */
+/** A swarm member whose turn ended while it still holds work handed to it: continue it and finish with handoff or report. */
+export function swarmReminderPrompt(run: Run, handoffs: readonly Handoff[]): string {
+  const first = handoffs[0]!;
+  const from = run.members.find((member) => member.agentId === first.from)?.title ?? first.from;
+  const what = handoffs.length === 1 ? `the work ${from} handed you` : `the ${handoffs.length} handoffs still waiting on you (latest from ${from})`;
+  return [
+    `${PLUGIN_MESSAGE_PREFIX} Swarm run ${run.id}: your turn ended while you still hold ${what}.`,
+    first.context.trim() ? `## What they did and what is left\n${first.context.trim()}` : "",
+    "",
+    `- Continue it. When you are done: if someone else should carry on, pass it with \`${M.handoff}\` and your progress notes; if the goal is fully met, return your result to the lead with \`${M.report}\` and end your turn.`,
+    `- Still on it, or waiting for something (an answer, a background command): say what in one line and end your turn. The work stays yours.`,
+  ].filter((line, index) => line !== "" || index > 0).join("\n");
+}
+
+/** What the lead hears about tasks or swarm handoffs whose owners stopped without finishing them, and were reminded already; "" when none. */
 export function stalledLine(run: Run): string {
+  const handoffs = stalledHandoffs(run);
+  if (handoffs.length) {
+    const list = handoffs.map((handoff) => `H${handoff.seq} (${run.members.find((member) => member.agentId === handoff.to)?.title ?? handoff.to})`).join(", ");
+    return handoffs.length === 1
+      ? `${list} is still open, held by a member that stopped without handing the work on or reporting back: wake the member with \`${T.send}\`, or close the run (\`${T.close}\`) and report to the user.`
+      : `${list} are still open, held by members that stopped without handing the work on or reporting back: wake the members with \`${T.send}\`, or close the run (\`${T.close}\`) and report to the user.`;
+  }
   const stalled = stalledTasks(run);
   if (!stalled.length) return "";
   const list = stalled.map((task) => `${task.id} (${task.ownerTitle ?? "?"})`).join(", ");
@@ -336,6 +357,10 @@ export function leadNoticePrompt(run: Run): string {
     return `${PLUGIN_MESSAGE_PREFIX} Team run ${run.id} "${run.title}" finished round ${run.round} of ${run.rounds}${open ? ` with ${open} task${open === 1 ? "" : "s"} still open` : ""}.${stalled ? ` ${stalled}` : ""} Run \`${T.wait}\` (it returns at once) and \`${T.board}\` to read the board, check the done tasks against the brief's acceptance criteria, send back what misses them (\`${T.tasks}\`), and report to the user.`;
   }
   if (run.mode === "swarm") {
+    if (!runFinished(run)) {
+      const stalled = stalledLine(run);
+      return `${PLUGIN_MESSAGE_PREFIX} Swarm run ${run.id} "${run.title}" is not finished.${stalled ? ` ${stalled}` : ""} Run \`${T.wait}\` (it returns at once) to see the results so far, then report to the user.`;
+    }
     return `${PLUGIN_MESSAGE_PREFIX} Swarm run ${run.id} "${run.title}": all members have reported back. Run \`${T.wait}\` (it returns at once) to collect their results, check every success criterion, then report to the user. Your reply is recorded as the swarm's summary.`;
   }
   return `${PLUGIN_MESSAGE_PREFIX} Delegation run ${run.id} "${run.title}": every member has finished. Run \`${T.wait}\` (it returns at once) to collect their results, then report to the user.`;
@@ -379,7 +404,7 @@ export function chatNote(bin: string, shim: string | null = null): string {
 }
 
 /** The first message to the entry member of a swarm run: the agreed brief/goal and the handoff protocol. */
-export function swarmKickoffPrompt(run: Run, brief: Brief, roster: readonly RoleNote[], role: RoleNote, header = ""): string {
+export function swarmKickoffPrompt(run: Run, brief: Brief, roster: readonly RoleNote[], role: RoleNote, header = "", entryContext = ""): string {
   return [
     `${PLUGIN_MESSAGE_PREFIX} Swarm run ${run.id} started. The user and the lead agreed this goal:`,
     "",
@@ -388,6 +413,7 @@ export function swarmKickoffPrompt(run: Run, brief: Brief, roster: readonly Role
     "## Members in this swarm",
     ...rosterLines(roster),
     `You are "${role.name}" — the entry member. You receive the goal first.${header ? ` ${header}` : ""}`,
+    ...(entryContext.trim() ? ["", "## Opening context from the lead", entryContext.trim()] : []),
     "",
     "## How the swarm works",
     ...swarmBoardProtocol(run),

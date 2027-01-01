@@ -8,15 +8,20 @@ import { Button, Chip, Empty, Icon, Spinner, useNow } from "../kit";
 import { componentColor, EventRow, pageIcon, pageName, SectionTitle, tint, useWidth, type ComponentPage } from "./common";
 import { useRunDetail } from "./data";
 import { FlowDiagram } from "./diagram";
+import type { DiagramKind } from "./diagrams";
+import { SequenceDiagram } from "./sequence";
+import { DiagramSwitcher } from "./switcher";
+import { TreeDiagram } from "./tree";
 import { ComponentBody, PendingBrief } from "./pages";
 
 export { COMPONENT_PAGES, type ComponentPage } from "./common";
 export { useRunDetail } from "./data";
 
 /** Compact overview for a narrow sidebar (≈300-480px): participants, component cards with live summary + newest event, latest 8 flows, "all flows" link. */
-export function RunOverview({ run, pending, onOpen, onFocusAgent }: { run: RunView; pending: PendingBriefView | null; onOpen(page: ComponentPage): void; onFocusAgent?(terminalId: string): void }) {
+export function RunOverview({ run, pending, leadId, live, onOpen, onFocusAgent }: { run: RunView; pending: PendingBriefView | null; leadId?: string | null; live?: Record<string, string | null>; onOpen(page: ComponentPage): void; onFocusAgent?(terminalId: string): void }) {
   const now = useNow();
   const [intakeOpen, setIntakeOpen] = useState(false);
+  const [diagram, setDiagram] = useState<DiagramKind>("flow");
   const latest = [...run.events].reverse().slice(0, 8);
   // A new request's brief waits for the user while the last run is over.
   const intake = pending && !pending.confirmed && run.status === "closed" ? pending : null;
@@ -36,7 +41,14 @@ export function RunOverview({ run, pending, onOpen, onFocusAgent }: { run: RunVi
           {intakeOpen ? <PendingBrief pending={intake} now={now} /> : null}
         </div>
       ) : null}
-      <FlowDiagram run={run} pending={pending} now={now} onOpen={onOpen} onFocusAgent={onFocusAgent} hint={false} />
+      <DiagramSwitcher value={diagram} onChange={setDiagram} />
+      {diagram === "flow" ? (
+        <FlowDiagram run={run} pending={pending} now={now} live={live} leadId={leadId} onOpen={onOpen} onFocusAgent={onFocusAgent} hint={false} />
+      ) : diagram === "sequence" ? (
+        <SequenceDiagram run={run} now={now} live={live} leadId={leadId} hint={false} onOpen={onOpen} onFocusAgent={onFocusAgent} />
+      ) : (
+        <TreeDiagram run={run} live={live} leadId={leadId} hint={false} onOpen={onOpen} onFocusAgent={onFocusAgent} />
+      )}
       <section className="r-overview-flows">
         <SectionTitle icon="activity">{t("flow.recent")}</SectionTitle>
         {latest.length ? (

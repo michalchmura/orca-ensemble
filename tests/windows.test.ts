@@ -1,13 +1,14 @@
 // Windows: Orca ships its CLI there as `resources\bin\orca.exe` (a native launcher, not a shell script), Node serves
 // local sockets as named pipes, PATH is split by `;` under a key of any case, and workspaces can be in WSL.
+import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runOrca } from "../src/cli/orca-cli";
-import { cliBeside, cliCommand, cliFromEnv, cliMissing, terminalGone, cliOnPath, listModelsCommand, OrcaAdapter, type OrcaWorker } from "../src/worker/adapter";
+import { cliBeside, cliCommand, cliFromEnv, cliInResources, cliMissing, terminalGone, cliOnPath, listModelsCommand, OrcaAdapter, type OrcaWorker } from "../src/worker/adapter";
 import { createApi } from "../src/worker/api";
 import { onAgentLaunch, onAgentPrompt, shellQuote, shellWords, takeHookLaunchNote, windowsProgram, type HookDeps } from "../src/worker/hooks";
 import { listenRetrying } from "../src/worker/listen";
@@ -57,6 +58,31 @@ describe("finding Orca's CLI", () => {
     ship("bin", "orca.exe");
     ship("resources", "bin", "orca.exe");
     expect(cliBeside(join(install(), "app", "Orca.exe"), "win32")).toBeNull();
+  });
+
+  // Orca runs a plugin's worker on the runtime in its resources folder, which is not beside Orca.exe (#60).
+  it("takes orca.exe from the resources folder that holds the runtime the worker runs on, and from no other place that deep", () => {
+    const cli = ship("resources", "bin", "orca.exe");
+    expect(cliBeside(join(install(), "resources", "runtime", "bun-aot", "orca-runtime.exe"), "win32")).toBe(cli);
+    expect(cliBeside(join(install(), "resources", "other", "bun-aot", "orca-runtime.exe"), "win32")).toBeNull();
+    expect(cliBeside(join(install(), "resources", "runtime", "bun-aot", "1.4.321", "orca-runtime.exe"), "win32")).toBeNull();
+  });
+
+  it("takes the CLI in the resources folder Orca names, wherever the worker's runtime sits (#60)", () => {
+    const resources = join(install(), "resources");
+    expect(cliInResources({ ORCA_APP_RESOURCES_PATH: resources }, "win32")).toBeNull();
+    const exe = ship("resources", "bin", "orca.exe");
+    expect(cliInResources({ ORCA_APP_RESOURCES_PATH: resources }, "win32")).toBe(exe);
+    expect(cliInResources({ ORCA_APP_RESOURCES_PATH: resources }, "darwin")).toBeNull();
+    const launcher = ship("resources", "bin", "orca-ide");
+    expect(cliInResources({ ORCA_APP_RESOURCES_PATH: resources }, "linux")).toBe(launcher);
+    const script = ship("resources", "bin", "orca");
+    expect(cliInResources({ ORCA_APP_RESOURCES_PATH: resources }, "linux")).toBe(script);
+    expect(cliInResources({ ORCA_APP_RESOURCES_PATH: "resources" }, "linux")).toBeNull();
+    expect(cliInResources({}, "win32")).toBeNull();
+    vi.stubEnv("ORCA_APP_RESOURCES_PATH", resources);
+    ship("resources", "bin", orcaCliName());
+    expect(new OrcaAdapter(worker).cliPath).toBe(join(resources, "bin", orcaCliName()));
   });
 
   it("takes the orca script elsewhere, and never a launcher of the other platform", () => {
@@ -178,11 +204,46 @@ describe("running Orca's CLI", () => {
     expect(run.options.env).toMatchObject({ SYSTEMROOT: "D:\\Win", windir: "D:\\Win", PATH: "C:\\Program Files\\Orca\\resources\\bin;D:\\Win\\System32;D:\\Win" });
   });
 
-  it("runs the orca script through bash on macOS and Linux, as before", () => {
-    const run = cliCommand("/Applications/Orca.app/Contents/Resources/bin/orca", ["status", "--json"], "/Users/me/orca", "darwin", { TMPDIR: "/var/t/" });
-    expect(run.file).toBe("/bin/bash");
-    expect(run.args).toEqual(["/Applications/Orca.app/Contents/Resources/bin/orca", "status", "--json"]);
-    expect(run.options.env).toMatchObject({ PATH: "/Applications/Orca.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin", TMPDIR: "/var/t/", ORCA_USER_DATA_PATH: "/Users/me/orca" });
+  it("runs the launcher directly on macOS and Linux, keeping the worker's PATH and leaving its other variables out", () => {
+    const cli = "/Applications/Orca.app/Contents/Resources/bin/orca";
+    const run = cliCommand(cli, ["status", "--json"], "/Users/me/orca", "darwin", { TMPDIR: "/var/t/", PATH: "/run/current-system/sw/bin:/usr/bin:/bin", ORCA_TERMINAL_HANDLE: "term_x" });
+    expect(run.file).toBe(cli);
+    expect(run.args).toEqual(["status", "--json"]);
+    expect(run.options).toEqual({
+      windowsHide: true,
+      env: { HOME: expect.any(String), PATH: "/Applications/Orca.app/Contents/Resources/bin:/run/current-system/sw/bin:/usr/bin:/bin", TMPDIR: "/var/t/", ORCA_USER_DATA_PATH: "/Users/me/orca" },
+    });
+
+    const fallback = cliCommand(cli, [], "/Users/me/orca", "linux", { TMPDIR: "/tmp" });
+    expect(fallback.options.env.PATH).toBe("/Applications/Orca.app/Contents/Resources/bin:/usr/bin:/bin:/usr/sbin:/sbin");
+  });
+
+  it.skipIf(process.platform === "win32")("executes a launcher script through its #!/usr/bin/env bash shebang with the worker's PATH and a small environment", () => {
+    const dir = join(root, "launcher dir");
+    mkdirSync(dir, { recursive: true });
+    const cli = join(dir, "orca");
+    writeFileSync(cli, '#!/usr/bin/env bash\nprintf \'%s\\n\' "$1" "$ORCA_USER_DATA_PATH" "$ORCA_TERMINAL_HANDLE"\n');
+    chmodSync(cli, 0o755);
+    const run = cliCommand(cli, ["status"], "/tmp/my profile", "linux", { PATH: process.env.PATH ?? "", ORCA_TERMINAL_HANDLE: "term_x" });
+    expect(execFileSync(run.file, run.args, { ...run.options, encoding: "utf8" })).toBe("status\n/tmp/my profile\n\n");
+  });
+
+  it("asks for models with an existing SHELL, else zsh on macOS, bash from PATH on Linux, or /bin/sh", () => {
+    const first = join(root, "first");
+    const second = join(root, "second");
+    mkdirSync(first);
+    mkdirSync(second);
+    const bash = join(second, "bash");
+    writeFileSync(bash, "");
+    const missing = join(root, "missing-shell");
+    expect(listModelsCommand("pi", "linux", { SHELL: process.execPath, PATH: first })).toEqual({ file: process.execPath, args: ["-lc", "pi --list-models"] });
+    expect(listModelsCommand("pi", "darwin", { SHELL: process.execPath, PATH: first })).toEqual({ file: process.execPath, args: ["-lc", "pi --list-models"] });
+    expect(listModelsCommand("pi", "darwin", { SHELL: missing, PATH: first })).toEqual({ file: "/bin/zsh", args: ["-lc", "pi --list-models"] });
+    expect(listModelsCommand("pi", "darwin", { PATH: first })).toEqual({ file: "/bin/zsh", args: ["-lc", "pi --list-models"] });
+    expect(listModelsCommand("omp", "linux", { PATH: ["", first, second].join(delimiter) }, "omp models --json")).toEqual({ file: bash, args: ["-lc", "omp models --json"] });
+    expect(listModelsCommand("pi", "linux", { SHELL: missing, PATH: second })).toEqual({ file: bash, args: ["-lc", "pi --list-models"] });
+    expect(listModelsCommand("pi", "linux", { PATH: "" })).toEqual({ file: "/bin/sh", args: ["-lc", "pi --list-models"] });
+    expect(listModelsCommand("pi", "linux", {})).toEqual({ file: "/bin/sh", args: ["-lc", "pi --list-models"] });
   });
 
   it("asks pi or omp for its models through cmd on Windows, and a login shell elsewhere", () => {
@@ -331,7 +392,7 @@ describe("project names", () => {
 
 describe("starting a team from the panel on Windows", () => {
   it("refuses a WSL workspace, whose agents can't reach the plugin", async () => {
-    const api = createApi({ adapter: new OrcaAdapter(worker), store: new Store(join(root, ".data")), settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [], platform: "win32" } as never);
+    const api = createApi({ adapter: new OrcaAdapter(worker), store: new Store(join(root, ".data")), settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [], platform: "win32" } as never);
     await expect(api.start({ workspacePath: "\\\\wsl.localhost\\Ubuntu\\repo", team: { preset: "any" }, request: "go" } as never)).rejects.toThrow(/WSL/);
     await expect(api.start({ projectPath: "//wsl$/Ubuntu/repo", newWorkspace: { name: "w" }, team: { preset: "any" }, request: "go" } as never)).rejects.toThrow(/WSL/);
     await expect(api.adopt({ terminalId: "t", workspaceId: null, path: "\\\\wsl$\\Ubuntu\\repo", team: { preset: "any" } } as never)).rejects.toThrow(/WSL/);
@@ -505,7 +566,29 @@ describe("agent-team in PowerShell and cmd", () => {
     expect(text).toContain('"%AGENT_TEAM_NODE%" "%AGENT_TEAM_SCRIPT%" %*');
     expect(text).toMatch(/no Node\.js found to run the command\. 1>&2\r\nexit \/b 2\r\n$/);
     // Every run passes its exit code on, so an agent sees a failed call fail.
-    expect(text.match(/%\*\r\nexit \/b %errorlevel%\r\n/g)).toHaveLength(2);
+    expect(text.match(/%\*\r\nexit \/b %errorlevel%\r\n/g)).toHaveLength(3);
+    // Orca's compiled runtime (orca-runtime.exe, or orca-runtime-<hash>.exe where Orca copied it) is no Node.
+    expect(text).toContain('if /i "%AGENT_TEAM_NODE_NAME:~0,12%"=="orca-runtime" goto runtime\r\n');
+    expect(text).toContain(':runtime\r\n"%AGENT_TEAM_NODE%" --orca-internal-child run-script "%AGENT_TEAM_SCRIPT%" %*\r\n');
+  });
+
+  it.skipIf(process.platform === "win32")("runs without Node on what Orca gives: its Electron as Node, its compiled runtime through run-script", () => {
+    // Stands in for either program: prints how it was called.
+    const program = (name: string) => {
+      const file = join(root, name);
+      writeFileSync(file, '#!/bin/sh\necho "${ELECTRON_RUN_AS_NODE:-0}|$*"\n', { mode: 0o755 });
+      return file;
+    };
+    // `dirname` is all the scripts need from PATH; no node on it.
+    const path = join(root, "bin");
+    mkdirSync(path);
+    writeFileSync(join(path, "dirname"), '#!/bin/sh\necho "${1%/*}"\n', { mode: 0o755 });
+    for (const command of ["agent-team", "orca-ensemble"]) {
+      const run = (node: string) => execFileSync(join(pluginRoot, "bin", command), ["status", "{}"], { env: { PATH: path, AGENT_TEAM_NODE: node }, encoding: "utf8" });
+      const script = `${join(pluginRoot, "bin")}/../dist/${command}.cjs`;
+      expect(run(program("Orca"))).toBe(`1|${script} status {}\n`);
+      for (const name of ["orca-runtime", "orca-runtime-0123456789abcdef.exe"]) expect(run(program(name))).toBe(`0|--orca-internal-child run-script ${script} status {}\n`);
+    }
   });
 
   it("has Windows line endings, which cmd needs to find its labels, and git keeps them", () => {

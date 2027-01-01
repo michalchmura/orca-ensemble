@@ -1,8 +1,8 @@
 // How Orca runs each agent: as a chat (Orca's own graphical client) or in a terminal, which model ids it takes, and how
 // a chat is named. claude, codex, omp and grok work as chats and default to one; opencode can be one; cursor, kimi and
 // copilot have a chat client that needs their CLI on the host. pi's chat starts and does nothing, so pi always runs in a
-// terminal; gemini, qwen-code, droid and the rest have no chat. antigravity and hermes chats run in a tool process several
-// chats share, whose shells carry no caller identity: the plugin runs them in terminals.
+// terminal; antigravity can be a chat when a team asks for one; gemini, qwen-code, droid and the rest have no chat. hermes
+// chats run in a tool process several chats share, whose shells carry no caller identity: the plugin runs them in terminals.
 
 /** Where an agent runs: Orca's chat (graphical) client, or its CLI in a terminal. */
 export const SURFACES = ["chat", "terminal"] as const;
@@ -18,11 +18,12 @@ export const CHAT_AGENTS: ReadonlySet<string> = new Set(["claude", "codex", "omp
 export const TERMINAL_ONLY: ReadonlySet<string> = new Set(["pi"]);
 
 /**
- * Agents Orca runs as chats in one tool process several chats share (`agy acp`, Hermes; Orca's
- * SHARED_TOOL_PROCESS_SESSION_FILES). Their shells carry no ORCA_AGENT_SESSION_ID, only a token Orca's CLI trades for it,
- * so a team runs them in a terminal, whatever it says (issue #13).
+ * Agents Orca runs as chats in one tool process several chats share. Their shells carry no ORCA_AGENT_SESSION_ID, only a
+ * token Orca's CLI trades for it, so a team runs them in a terminal, whatever it says (issue #13). Not antigravity any
+ * more: Orca (seen in 1.4.314 and later) gives each of its chats an `agy acp` of its own, whose shells name their caller
+ * (#61); on an older Orca agent-team asks `orca status` which chat it is (sharedToolCaller).
  */
-export const SHARED_TOOL_PROCESS_AGENTS: ReadonlySet<string> = new Set(["antigravity", "hermes"]);
+export const SHARED_TOOL_PROCESS_AGENTS: ReadonlySet<string> = new Set(["hermes"]);
 
 export const canChat = (agent: string): boolean => CHAT_AGENTS.has(agent.trim());
 
@@ -41,8 +42,8 @@ export const AGENT_COMMANDS: Readonly<Record<string, string>> = {
 
 export const agentCommand = (agent: string): string => AGENT_COMMANDS[agent] ?? agent;
 
-/** Agents the editor offers the chat-or-terminal choice for: the ones above, opencode, and dsh (a model works only in its chat). */
-export const CHAT_OFFERED: ReadonlySet<string> = new Set([...CHAT_AGENTS, "opencode", "dsh"]);
+/** Agents the editor offers the chat-or-terminal choice for: the ones above, opencode, antigravity, and dsh (a model works only in its chat). */
+export const CHAT_OFFERED: ReadonlySet<string> = new Set([...CHAT_AGENTS, "opencode", "antigravity", "dsh"]);
 
 /**
  * Where an agent runs: never a chat for a terminal-only agent or one whose chats share a tool process; else a chat when

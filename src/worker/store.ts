@@ -66,6 +66,8 @@ export interface MemberSession {
   /** The Orca task its dispatch is for: its `worker_done` names it. */
   orcaTaskId?: string;
   title: string;
+  /** What its tab is called, when that is not its title (the run's title goes before it, #92). */
+  tabName?: string;
   createdAt: string;
 }
 
@@ -312,9 +314,23 @@ export class Store {
     });
   }
 
+  /** Forgets a planner job (dismissed from the panel). */
+  removePlanner(terminalId: string): Promise<void> {
+    return this.updateIndex((index) => {
+      delete index.planners[terminalId];
+    });
+  }
+
   setMember(member: MemberSession): Promise<void> {
     return this.updateIndex((index) => {
       index.members[member.terminalId] = member;
+    });
+  }
+
+  patchMember(terminalId: string, patch: Partial<MemberSession>): Promise<void> {
+    return this.updateIndex((index) => {
+      const member = index.members[terminalId];
+      if (member) index.members[terminalId] = { ...member, ...patch };
     });
   }
 

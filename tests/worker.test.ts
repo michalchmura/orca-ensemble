@@ -5,13 +5,13 @@ import { delimiter, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { outdatedTaiwanTerms } from "./taiwan-terms";
 import { OrcaAdapter, type OrcaWorker } from "../src/worker/adapter";
-import { advance, handleShim, initCollaboration, onAgentStatus, reconcile } from "../src/worker/collab";
+import { advance, handleShim, initCollaboration, onAgentStatus, reapGonePlanners, reconcile, reports, trySummarize } from "../src/worker/collab";
 import { createApi } from "../src/worker/api";
 import { LAUNCH_MARKER, onAgentLaunch, onAgentPrompt, OPENCODE_HOOK_BUDGET_MS, parseDirective, shellQuote, shellTokens, shellWords, takeHookLaunchNote, type HookDeps } from "../src/worker/hooks";
-import { detectOrchestration, resetOrchestrationSupport } from "../src/worker/orchestra";
+import { detectOrchestration, Orchestra, resetOrchestrationSupport } from "../src/worker/orchestra";
 import { MEMBER_LAUNCH_TTL_MS, Store, type LeadSession } from "../src/worker/store";
 import { lastReplyFromScreen, typedAfter } from "../src/worker/transcripts";
-import { addTasks, claimTask, createRun, finishMember, openHandoffs, updateMember, upsertMember, type Run } from "../src/shared/collab";
+import { addHandoff, addTasks, claimTask, createRun, finishMember, MAX_REMINDERS, openHandoffs, tabName, undeliveredHandoffs, updateMember, upsertMember, type Run } from "../src/shared/collab";
 import { checkTeam, type Team } from "../src/shared/team";
 
 const worker: OrcaWorker = {
@@ -171,6 +171,69 @@ beforeEach(async () => {
   store = new Store(join(root, ".data"));
   await store.load();
   initCollaboration(fake, store, async (session) => ({ team: session.team, source: "the test team" }), "/plugins/ensemble/bin/agent-team");
+});
+
+describe("the run's title in member tab names (#92)", () => {
+  /** Starts with the setting as `on.value`; `names` lists each rename Orca was asked for. */
+  const named = (on: { value: boolean }) => {
+    const renames: string[][] = [];
+    class NamingOrca extends PlainOrca {
+      override async runCli<T>(args: string[]): Promise<T> {
+        if (verb(args) === "terminal rename") renames.push(args);
+        return super.runCli<T>(args);
+      }
+    }
+    const orca = new NamingOrca();
+    initCollaboration(orca, store, async (session) => ({ team: session.team, source: "the test team" }), "/plugins/ensemble/bin/agent-team", null, async () => on.value);
+    return { orca, names: () => renames.map((args) => [args[args.indexOf("--terminal") + 1], args[args.indexOf("--title") + 1]]) };
+  };
+  const finish = async (orca: FakeOrca, terminalId: string) => {
+    // An idle lead takes the member's result at once.
+    orca.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await shim(terminalId, "report", { result: "done" });
+    orca.idle(terminalId);
+  };
+  const delegate = (title: string) => shim("lead1", "delegate", { tasks: [{ role: "writer", task: "Write it" }], title });
+
+  it("names a member after its role while the setting is off", async () => {
+    const { orca, names } = named({ value: false });
+    await store.setLead(lead("delegation"));
+    await delegate("Add retry logic");
+    await finish(orca, "term_m1");
+    expect((await delegate("Fix the login page")).text).toContain("continued");
+    expect(names()).toEqual([["term_m1", "writer"]]);
+  });
+
+  it("puts the run's title first, renames a reused member for new work, and leaves its title in the run alone", async () => {
+    const on = { value: true };
+    const { orca, names } = named(on);
+    await store.setLead(lead("delegation"));
+    await delegate("Add retry logic");
+    expect(names()).toEqual([["term_m1", "Add retry logic · writer"]]);
+    expect(store.member("term_m1")).toMatchObject({ title: "writer", tabName: "Add retry logic · writer" });
+    expect(store.leadRun("lead1", true)!.members.map((member) => member.title)).toEqual(["writer"]);
+
+    await finish(orca, "term_m1");
+    expect((await delegate("Fix the login page")).text).toContain("continued");
+    expect(names().slice(1)).toEqual([["term_m1", "Fix the login page · writer"]]);
+
+    // The same work again changes nothing; turned off, the next work gives the member its own name back.
+    await finish(orca, "term_m1");
+    await delegate("Fix the login page");
+    expect(names()).toHaveLength(2);
+    await finish(orca, "term_m1");
+    on.value = false;
+    await delegate("Anything");
+    expect(names().slice(2)).toEqual([["term_m1", "writer"]]);
+    expect(store.member("term_m1")?.tabName).toBeUndefined();
+  });
+
+  it("shortens a long title so the role stays visible, and uses the role alone without a title", () => {
+    const name = tabName("tester 2", { id: "R1", title: "Rework how the importer\nretries failed uploads" });
+    expect(name).toBe("Rework how the importer… · tester 2");
+    expect(tabName("tester", { id: "R1", title: "R1" })).toBe("tester");
+    expect(tabName("tester")).toBe("tester");
+  });
 });
 
 describe("agent-team for terminals outside a team", () => {
@@ -501,6 +564,50 @@ describe("team mode through agent-team", () => {
   });
 });
 
+describe("posts to a busy lead (#89)", () => {
+  const post = (agent: string, text: string) => shim(agent, "post", { kind: "question", text, to: ["lead"] });
+  /** A team run with both members at work and the lead in a turn of its own. */
+  const busyRun = async () => {
+    await store.setLead(lead("team"));
+    await shim("lead1", "brief", { brief: { title: "Todo", goal: "A todo list", requirements: ["three items"], acceptance: ["three lines"] }, tasks: [{ title: "Write the list", role: "writer" }, { title: "Write the checks", role: "checker" }] });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    expect((await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel" })).isError).toBe(false);
+    const [writer, checker] = fake.launched.map((entry) => entry.terminalId);
+    fake.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "working", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    fake.sent = [];
+    return { id: store.leadRun("lead1", true)!.id, writer: writer!, checker: checker! };
+  };
+  const toLead = () => fake.sent.filter((entry) => entry.terminalId === "lead1").map((entry) => entry.text);
+
+  const pause = (ms: number) => new Promise((done) => setTimeout(done, ms));
+  /** The lead got both questions, each once. */
+  const expectBoth = async (id: string) => {
+    await vi.waitFor(() => expect(store.get(id)!.leadInboxSeq).toBe(store.get(id)!.posts.at(-1)!.seq), { timeout: 10_000 });
+    const texts = toLead().join("\n");
+    expect(texts.split("Which format?")).toHaveLength(2);
+    expect(texts.split("Which folder?")).toHaveLength(2);
+  };
+
+  it("sends every post at the lead's turn end when no notice went in before it", async () => {
+    const { id, writer, checker } = await busyRun();
+    await Promise.all([post(writer, "Which format?"), pause(300).then(() => post(checker, "Which folder?"))]);
+    expect(toLead()).toEqual([]);
+    fake.idle("lead1");
+    await advance(id);
+    await expectBoth(id);
+  }, 30_000);
+
+  it("keeps a post whose notice was given up while a newer one was still being tried", async () => {
+    const { id, writer, checker } = await busyRun();
+    // The first post is tried for 3 s, the second from 2 s on; the lead's turn ends in between the two giving up.
+    const posts = [post(writer, "Which format?"), pause(2000).then(() => post(checker, "Which folder?"))];
+    await pause(3500);
+    fake.idle("lead1");
+    await Promise.all(posts);
+    await expectBoth(id);
+  }, 30_000);
+});
+
 describe("a team that auto-approves briefs", () => {
   it("starts the team when the brief is recorded, without the user's confirmation", async () => {
     await store.setLead({ ...lead("team"), team: { ...team("team"), autoApprove: true } });
@@ -595,7 +702,7 @@ describe("swarm mode through agent-team", () => {
       ["pass", entry.agentId, checker.agentId],
     ]);
     // Both handoffs are delivered as they reach their members.
-    expect(afterPass.members.every((member) => member.handoffOwed === 0)).toBe(true);
+    expect(afterPass.handoffs.every((handoff) => handoff.deliveredAt)).toBe(true);
 
     // Each member returns its result to the lead.
     // Before members finish, tell FakeOrca that lead1 is idle so the plugin can notify it without retrying.
@@ -633,6 +740,61 @@ describe("swarm mode through agent-team", () => {
     expect(run.mode).toBe("swarm");
     expect(run.handoffs[0]).toMatchObject({ kind: "goal" });
     expect(store.pendingBrief("lead1")).toBeNull();
+  });
+
+  it("starts a swarm from an auto-approved brief when the entry role is given", async () => {
+    await store.setLead({ ...lead("auto"), team: { ...team("auto"), autoApprove: true } });
+    const recorded = await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }, { title: "Check notes", role: "checker" }],
+      entryRole: "writer",
+      entryContext: "Focus on notes/a.txt",
+    });
+    expect(recorded.isError).toBe(false);
+    expect(recorded.text).toMatch(/Swarm run \S+ "Docs" started/);
+    const run = store.leadRun("lead1", true)!;
+    expect(run.mode).toBe("swarm");
+    expect(store.lead("lead1")!.locked).toBe("swarm");
+    // The entry member gets the opening context and every role of the brief, so it knows whom it can hand off to.
+    const entry = run.members[0]!;
+    const launch = fake.launched.find((item) => item.terminalId === entry.agentId)!;
+    expect(launch.prompt).toContain("Focus on notes/a.txt");
+    const roster = launch.prompt.split("## Members in this swarm")[1]!.split("You are")[0]!;
+    expect(roster).toContain("writer");
+    expect(roster).toContain("checker");
+  });
+
+  it("refuses a handoff to yourself", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", { brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] }, tasks: [{ title: "Write notes", role: "writer" }] });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    expect((await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" })).isError).toBe(false);
+    const run = store.leadRun("lead1", true)!;
+    const entry = run.members[0]!;
+    const refused = await shim(entry.agentId, "handoff", { to: "writer", context: "over to me" });
+    expect(refused.isError).toBe(true);
+    expect(refused.text).toContain("yourself");
+    expect(store.get(run.id)!.handoffs.map((handoff) => handoff.kind)).toEqual(["goal"]);
+  });
+
+  it("hands a task the sender is doing, and its file claims, to the receiver", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", { brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] }, tasks: [{ title: "Write notes", role: "writer" }] });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    expect((await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" })).isError).toBe(false);
+    const runId = store.leadRun("lead1", true)!.id;
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    const at = new Date().toISOString();
+    await store.mutate(runId, (current) => {
+      const added = addTasks(current, [{ title: "Write notes", detail: "", role: "writer", after: [], files: ["notes/a.txt"] }], "lead", at).run;
+      return { ...claimTask(added, entry.agentId, "T1", at).run, claims: [{ role: "writer", agentId: entry.agentId, path: "notes/a.txt", at }] };
+    });
+    const passed = await shim(entry.agentId, "handoff", { to: "checker", context: "notes are written", taskId: "T1" });
+    expect(passed.isError).toBe(false);
+    const after = store.get(runId)!;
+    const checker = after.members.find((member) => member.role === "checker")!;
+    expect(after.tasks.find((task) => task.id === "T1")).toMatchObject({ owner: checker.agentId, ownerTitle: checker.title, state: "doing" });
+    expect(after.claims.map((claim) => [claim.role, claim.agentId, claim.path])).toEqual([["checker", checker.agentId, "notes/a.txt"]]);
   });
 
   it("refuses swarm tools in a session set to none, and locks an auto session to swarm on its first run", async () => {
@@ -675,6 +837,232 @@ describe("swarm mode through agent-team", () => {
     const entry = store.leadRun("lead1", true)!.members[0]!;
     const launch = fake.launched.find((item) => item.terminalId === entry.agentId)!;
     expect(launch.prompt).toContain("agent-team handoff");
+  });
+
+  it("records the lead's reply as the swarm summary once all members have returned and been collected", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const run = store.leadRun("lead1", true)!;
+    const entry = run.members[0]!;
+    fake.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await shim(entry.agentId, "handoff", { to: "checker", context: "done writing" });
+    const run2 = store.leadRun("lead1", true)!;
+    const checker = run2.members.find((m) => m.role === "checker")!;
+    await shim(checker.agentId, "report", { result: "Checked: all green." });
+    await shim(entry.agentId, "report", { result: "Wrote notes/a.txt" });
+    // The lead collects the results with wait, then ends its turn with the summary.
+    const waited = await shim("lead1", "wait", {});
+    expect(waited.text).toContain("Every member has reported back");
+    fake.idle("lead1");
+    reports.set("lead1", "Great work: docs written and verified.");
+    const done = await trySummarize("lead1");
+    expect(done).toBe(true);
+    const after = store.leadRun("lead1", false)!;
+    expect(after.handoffs.some((h) => h.kind === "summary" && h.context === "Great work: docs written and verified.")).toBe(true);
+  });
+
+  it("does not capture a swarm summary from an earlier lead reply before the results are collected", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    fake.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await shim(entry.agentId, "handoff", { to: "checker", context: "done writing" });
+    const checker = store.leadRun("lead1", true)!.members.find((m) => m.role === "checker")!;
+    await shim(checker.agentId, "report", { result: "Checked: all green." });
+    await shim(entry.agentId, "report", { result: "Wrote notes/a.txt" });
+    // Every member returned, but the lead hasn't collected the results: an earlier idle reply is not the summary.
+    fake.idle("lead1");
+    reports.set("lead1", "Kickoff reply, not the summary.");
+    expect(await trySummarize("lead1")).toBe(false);
+    expect(store.leadRun("lead1", false)!.handoffs.some((h) => h.kind === "summary")).toBe(false);
+    // Once the lead collects and replies, the reply is recorded.
+    await shim("lead1", "wait", {});
+    fake.idle("lead1");
+    reports.set("lead1", "Final summary.");
+    expect(await trySummarize("lead1")).toBe(true);
+    const after = store.leadRun("lead1", false)!;
+    expect(after.handoffs.find((h) => h.kind === "summary")!.context).toBe("Final summary.");
+  });
+
+  it("does not capture a swarm summary while another member still works", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    fake.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await shim(entry.agentId, "handoff", { to: "checker", context: "done writing" });
+    const checker = store.leadRun("lead1", true)!.members.find((m) => m.role === "checker")!;
+    // The checker returns while the entry member still works.
+    await shim(checker.agentId, "report", { result: "Checked: all green." });
+    fake.idle("lead1");
+    reports.set("lead1", "Stale reply while the writer is still working.");
+    expect(await trySummarize("lead1")).toBe(false);
+    expect(store.leadRun("lead1", false)!.handoffs.some((h) => h.kind === "summary")).toBe(false);
+  });
+
+  it("marks an idle receiver working again when a handoff is delivered to it", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const runId = store.leadRun("lead1", true)!.id;
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    await shim(entry.agentId, "handoff", { to: "checker", context: "first pass" });
+    const checker = store.get(runId)!.members.find((m) => m.role === "checker")!;
+    await shim(checker.agentId, "report", { result: "Checked: all green." });
+    fake.idle(checker.agentId);
+    expect(store.get(runId)!.members.find((m) => m.agentId === checker.agentId)!.state).toBe("done");
+    // The entry member hands more work to the idle checker: it goes back to work, not done.
+    const again = await shim(entry.agentId, "handoff", { to: "checker", context: "second pass" });
+    expect(again.isError).toBe(false);
+    const woken = store.get(runId)!.members.find((m) => m.agentId === checker.agentId)!;
+    expect(woken.state).toBe("working");
+    expect(woken.collected).toBe(false);
+    // Its report is still to come: the run is not finished while it works.
+    await shim(entry.agentId, "report", { result: "all handed over" });
+    expect(runFinishedState(store.get(runId)!)).toBe(false);
+    expect(openHandoffs(store.get(runId)!)).toHaveLength(1);
+  });
+
+  it("keeps a handoff queued for a busy receiver instead of starting a duplicate member", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const runId = store.leadRun("lead1", true)!.id;
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    await shim(entry.agentId, "handoff", { to: "checker", context: "first pass" });
+    const checker = store.get(runId)!.members.find((m) => m.role === "checker")!;
+    expect(checker.state).toBe("working");
+    const launched = fake.launched.length;
+    const stamp = new Date().toISOString();
+    await store.mutate(runId, (current) => addHandoff(current, { at: stamp, from: entry.agentId, to: checker.agentId, taskId: null, kind: "pass", context: "queued while busy" }, stamp).run);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const moving = advance(runId);
+      await vi.advanceTimersByTimeAsync(10_000);
+      await moving;
+    } finally {
+      vi.useRealTimers();
+    }
+    const after = store.get(runId)!;
+    // The checker is busy: no second member is started, and the handoff waits for it.
+    expect(fake.launched).toHaveLength(launched);
+    expect(after.members.filter((m) => m.role === "checker")).toHaveLength(1);
+    expect(undeliveredHandoffs(after).map((h) => h.context)).toEqual(["queued while busy"]);
+  });
+
+  it("keeps the numbered title when a handoff starts a new member for a role", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const runId = store.leadRun("lead1", true)!.id;
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    await shim(entry.agentId, "handoff", { to: "checker", context: "first pass" });
+    const checker = store.get(runId)!.members.find((m) => m.role === "checker")!;
+    // The first checker is gone and failed; a handoff to the role starts a second checker.
+    fake.gone.add(checker.agentId);
+    const stamp = new Date().toISOString();
+    await store.mutate(runId, (current) => {
+      const failed = updateMember(current, checker.agentId, { state: "failed" }, stamp);
+      return addHandoff(failed, { at: stamp, from: entry.agentId, to: "checker", taskId: null, kind: "pass", context: "retry with a fresh checker" }, stamp).run;
+    });
+    await advance(runId);
+    const after = store.get(runId)!;
+    const fresh = after.members.find((m) => m.role === "checker" && m.agentId !== checker.agentId)!;
+    expect(fresh).toBeTruthy();
+    expect(fresh.title).toBe("checker 2");
+    expect(fresh.state).toBe("working");
+    expect(undeliveredHandoffs(after)).toHaveLength(0);
+  });
+
+  it("reminds a swarm member whose turn ended while it still holds a handoff, and keeps the handoff open", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const runId = store.leadRun("lead1", true)!.id;
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    await shim(entry.agentId, "handoff", { to: "checker", context: "first pass" });
+    const checker = store.get(runId)!.members.find((m) => m.role === "checker")!;
+    // The checker worked for a minute, then its turn ended without reporting or handing the work on.
+    await store.mutate(runId, (current) => updateMember(current, checker.agentId, { dispatchedAt: new Date(Date.now() - 60_000).toISOString() }, new Date().toISOString()));
+    await onAgentStatus({ terminalId: checker.agentId, state: "working" });
+    fake.idle(checker.agentId);
+    await onAgentStatus({ terminalId: checker.agentId, state: "done" });
+    expect(fake.sent.at(-1)).toMatchObject({ terminalId: checker.agentId });
+    expect(fake.sent.at(-1)!.text).toContain("your turn ended while you still hold the work");
+    expect(store.get(runId)!.members.find((m) => m.agentId === checker.agentId)).toMatchObject({ state: "working", reminders: 1 });
+    // The handoff stays open: the work is not done until the checker passes it on or reports.
+    expect(openHandoffs(store.get(runId)!).map((h) => h.to)).toEqual([checker.agentId]);
+    expect(store.get(runId)!.handoffs.some((h) => h.kind === "summary")).toBe(false);
+  });
+
+  it("tells the lead a swarm is not finished once a member stopped holding a handoff, and records no summary", async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    const runId = store.leadRun("lead1", true)!.id;
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    fake.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await shim(entry.agentId, "handoff", { to: "checker", context: "first pass" });
+    await shim(entry.agentId, "report", { result: "Wrote notes/a.txt" });
+    const checker = store.get(runId)!.members.find((m) => m.role === "checker")!;
+    const checkerTurnEnds = async () => {
+      await store.mutate(runId, (current) => updateMember(current, checker.agentId, { dispatchedAt: new Date(Date.now() - 60_000).toISOString() }, new Date().toISOString()));
+      await onAgentStatus({ terminalId: checker.agentId, state: "working" });
+      fake.idle(checker.agentId);
+      await onAgentStatus({ terminalId: checker.agentId, state: "done" });
+    };
+    for (let i = 0; i < MAX_REMINDERS; i += 1) await checkerTurnEnds();
+    expect(store.get(runId)!.members.find((m) => m.agentId === checker.agentId)!.reminders).toBe(MAX_REMINDERS);
+    expect(fake.sent.filter((sent) => sent.terminalId === "lead1")).toEqual([]);
+    // Reminders are used up: the lead hears the run is not finished, not that every result is back.
+    await checkerTurnEnds();
+    const notice = fake.sent.filter((sent) => sent.terminalId === "lead1").at(-1)!;
+    expect(notice.text).toContain("is not finished");
+    expect(notice.text).toContain(`H2 (checker)`);
+    expect(notice.text).not.toContain("all members have reported back");
+    const after = store.get(runId)!;
+    expect(after.events.at(-1)).toMatchObject({ component: "handoffs", action: "notify", subject: "not finished" });
+    // Collecting and replying doesn't turn the open handoff into a finished run: no summary is recorded.
+    const waited = await shim("lead1", "wait", {});
+    expect(waited.text).toContain("The swarm run is not finished.");
+    fake.idle("lead1");
+    reports.set("lead1", "Partial summary.");
+    expect(await trySummarize("lead1")).toBe(false);
+    expect(store.get(runId)!.handoffs.some((h) => h.kind === "summary")).toBe(false);
   });
 });
 
@@ -960,6 +1348,303 @@ describe("members that ride Orca's orchestration", () => {
     expect(reply.text).not.toContain("Stopped");
     expect(closed).toHaveBeenCalledWith(writer);
     expect(store.leadRun("lead1", false)!.status).toBe("closed");
+  });
+});
+
+describe("swarm members that ride Orca's orchestration", () => {
+  let on: OrchestratingOrca;
+  let caseNo = 0;
+  beforeEach(async () => {
+    on = new OrchestratingOrca();
+    resetOrchestrationSupport();
+    root = mkdtempSync(join(tmpdir(), "oat-"));
+    store = new Store(join(root, ".data"));
+    await store.load();
+    initCollaboration(on, store, async (session) => ({ team: session.team, source: "the test team" }), "/plugins/ensemble/bin/agent-team");
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    resetOrchestrationSupport();
+  });
+
+  /** Orca makes one Run when asked, records every task, and dispatches each; ids are per test so `sent` marks never leak. */
+  const takeWorkers = () => {
+    const tag = `s${++caseNo}_`;
+    let tasks = 0;
+    let dispatches = 0;
+    on.responses.set("orchestration run-create", { runId: `run_${tag}orca` });
+    on.responses.set("orchestration task-create", () => ({ taskId: `task_${tag}${++tasks}` }));
+    on.responses.set("orchestration dispatch", () => ({ dispatch: { id: `ctx_${tag}${++dispatches}` } }));
+    return { runId: `run_${tag}orca`, task: (n: number) => `task_${tag}${n}`, dispatch: (n: number) => `ctx_${tag}${n}` };
+  };
+
+  /** Records the brief and starts a swarm run whose entry member is the writer. */
+  const startSwarmRun = async () => {
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", {
+      brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt exists"] },
+      tasks: [{ title: "Write notes", role: "writer" }],
+    });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    const started = await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    expect(started.isError).toBe(false);
+    const run = store.leadRun("lead1", true)!;
+    return { run, entry: run.members[0]! };
+  };
+
+  /** An idle checker member already in the run, with no dispatch of its own yet. */
+  const idleChecker = async (run: Run, terminalId = "term_checker") => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    await store.setMember({ terminalId, leadTerminalId: "lead1", role: "checker", agent: "codex", surface: "terminal", title: "checker", createdAt: at });
+    await store.mutate(run.id, (current) => updateMember(upsertMember(current, { role: "checker", agentId: terminalId, title: "checker", task: "" }, at), terminalId, { state: "done" }, at));
+    on.agents.set(terminalId, { terminalId, title: null, agent: "codex", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    return terminalId;
+  };
+
+  /** The lead is idle, so the plugin's notice to it goes in at once rather than after its retries. */
+  const idleLead = () => {
+    on.agents.set("lead1", { terminalId: "lead1", title: null, agent: "claude", state: "done", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+  };
+
+  it("puts a swarm run on one Orca Run and its goal handoff on one task and one dispatch", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+
+    expect(on.callsOf("orchestration run-create")).toEqual([["orchestration", "run-create", "--objective", `${run.id} Docs`, "--from", "lead1"]]);
+    expect(store.leadRun("lead1", false)!.orcaRunId).toBe(ids.runId);
+    expect(store.member(entry.agentId)).toMatchObject({ dispatchId: ids.dispatch(1), orcaTaskId: ids.task(1), orcaRunId: ids.runId });
+
+    const created = on.callsOf("orchestration task-create");
+    expect(created).toHaveLength(1);
+    expect(created[0]).toEqual(["orchestration", "task-create", "--spec", expect.any(String), "--task-title", "Docs", "--run", ids.runId, "--from", "lead1"]);
+    const spec = created[0]![created[0]!.indexOf("--spec") + 1]!;
+    expect(spec).toContain("Writes notes.");
+    expect(spec).toContain("Write the docs");
+    expect(on.callsOf("orchestration dispatch")).toEqual([["orchestration", "dispatch", "--task", ids.task(1), "--to", entry.agentId, "--run", ids.runId, "--from", "lead1"]]);
+    expect(on.callsOf("orchestration dispatch").flat()).not.toContain("--inject");
+  });
+
+  it("gives a handoff to a new role its own task and dispatch, and settles the sender's dispatch", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+
+    // The entry member hands the work to the checker: a new member is started with the handoff in its launch prompt.
+    const passed = await shim(entry.agentId, "handoff", { to: "checker", context: "notes/a.txt is written; please check it." });
+    expect(passed.isError).toBe(false);
+    const checker = store.get(run.id)!.members.find((member) => member.role === "checker")!;
+    expect(store.member(checker.agentId)).toMatchObject({ dispatchId: ids.dispatch(2), orcaTaskId: ids.task(2), orcaRunId: ids.runId });
+
+    // One task and one dispatch per handoff: the goal's, then the checker's.
+    const created = on.callsOf("orchestration task-create");
+    expect(created).toHaveLength(2);
+    expect(created[1]![created[1]!.indexOf("--task-title") + 1]).toBe(`${entry.title} → ${checker.title}`);
+    expect(created[1]![created[1]!.indexOf("--spec") + 1]).toContain("notes/a.txt is written; please check it.");
+    expect(on.callsOf("orchestration dispatch")).toEqual([
+      ["orchestration", "dispatch", "--task", ids.task(1), "--to", entry.agentId, "--run", ids.runId, "--from", "lead1"],
+      ["orchestration", "dispatch", "--task", ids.task(2), "--to", checker.agentId, "--run", ids.runId, "--from", "lead1"],
+    ]);
+
+    // The sender's turn is over: its dispatch is abandoned (no worker_done, so the lead is told nothing).
+    expect(on.callsOf("orchestration worker-abandon").map((args) => args[args.indexOf("--dispatch") + 1])).toEqual([ids.dispatch(1)]);
+    expect(store.member(entry.agentId)?.dispatchId).toBeUndefined();
+    expect(on.callsOf("orchestration send")).toEqual([]);
+    // The receiver got the handoff in its launch prompt: nothing typed into it, no Orca mail needed.
+    expect(on.sent.filter((sent) => sent.terminalId === checker.agentId)).toEqual([]);
+  });
+
+  it("hands work to an existing member through Orca's handoff mail from the sender's own shell", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+    const checker = await idleChecker(run);
+
+    const execs: string[][] = [];
+    const caller = { handle: entry.agentId, exec: async (args: string[]) => (execs.push(args), { messageId: "msg_h1" }) };
+    const reply = await handleShim({ command: "handoff", input: { to: "checker", context: "notes/a.txt is written; please check it." }, terminalId: entry.agentId, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    expect(reply.isError).toBe(false);
+
+    // One task and one dispatch for the receiver...
+    expect(store.member(checker)).toMatchObject({ dispatchId: ids.dispatch(2), orcaTaskId: ids.task(2), orcaRunId: ids.runId });
+    expect(on.callsOf("orchestration dispatch").at(-1)).toEqual(["orchestration", "dispatch", "--task", ids.task(2), "--to", checker, "--run", ids.runId, "--from", "lead1"]);
+    // ...and the sender hands it over with Orca's handoff mail, from its own shell, to the receiver's dispatch.
+    expect(execs).toEqual([["orchestration", "send", "--type", "handoff", "--to", `dispatch:${ids.dispatch(2)}`, "--subject", "Ensemble", "--body", expect.stringContaining("notes/a.txt is written; please check it.")]]);
+    // Nothing typed into the receiver: Orca wakes it.
+    expect(on.sent.filter((sent) => sent.terminalId === checker)).toEqual([]);
+
+    const after = store.get(run.id)!;
+    expect(after.members.find((member) => member.agentId === checker)).toMatchObject({ state: "working" });
+    const pass = after.handoffs.find((handoff) => handoff.kind === "pass")!;
+    expect(pass).toMatchObject({ from: entry.agentId, to: checker });
+    expect(pass.deliveredAt).toBeTruthy();
+    // The sender's dispatch is abandoned without worker_done: only a final result goes to the lead.
+    expect(on.callsOf("orchestration worker-abandon").map((args) => args[args.indexOf("--dispatch") + 1])).toEqual([ids.dispatch(1)]);
+    expect(on.callsOf("orchestration send").filter((args) => args.includes("worker_done"))).toEqual([]);
+  });
+
+  it("queues the handoff through Orca for a busy receiver instead of waiting for it to go idle", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+    const checker = await idleChecker(run);
+    // The checker is busy in a turn of its own.
+    on.agents.set(checker, { terminalId: checker, title: null, agent: "codex", state: "working", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    await store.mutate(run.id, (current) => updateMember(current, checker, { state: "working" }, new Date().toISOString()));
+    const execs: string[][] = [];
+    const caller = { handle: entry.agentId, exec: async (args: string[]) => (execs.push(args), {}) };
+    const reply = await handleShim({ command: "handoff", input: { to: "checker", context: "take over when you can" }, terminalId: entry.agentId, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    expect(reply.isError).toBe(false);
+    expect(execs).toEqual([["orchestration", "send", "--type", "handoff", "--to", `dispatch:${ids.dispatch(2)}`, "--subject", "Ensemble", "--body", expect.stringContaining("take over when you can")]]);
+    // Nothing typed into the busy receiver: Orca queues the mail and wakes it when its turn ends.
+    expect(on.sent.filter((sent) => sent.terminalId === checker)).toEqual([]);
+    const after = store.get(run.id)!;
+    expect(after.handoffs.find((handoff) => handoff.kind === "pass")!.deliveredAt).toBeTruthy();
+    expect(after.members.find((member) => member.agentId === checker)!.state).toBe("working");
+  });
+
+  it("abandons the receiver's earlier dispatch before giving it the handoff's new one", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+    const checker = await idleChecker(run);
+    // The checker's previous turn still holds an open dispatch in Orca (Orca refuses a second one on the same terminal).
+    await store.setMember({ ...store.member(checker)!, dispatchId: "ctx_old", orcaTaskId: "task_old" });
+    on.responses.set("orchestration dispatch", (args: string[]) => {
+      if (on.callsOf("orchestration worker-abandon").every((call) => !call.includes("ctx_old"))) throw new Error("Terminal already has an active dispatch (ctx_old)");
+      return { dispatch: { id: ids.dispatch(2) } };
+    });
+
+    const execs: string[][] = [];
+    const caller = { handle: entry.agentId, exec: async (args: string[]) => (execs.push(args), {}) };
+    const reply = await handleShim({ command: "handoff", input: { to: "checker", context: "carry on from here" }, terminalId: entry.agentId, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    expect(reply.isError).toBe(false);
+    expect(on.callsOf("orchestration worker-abandon").map((args) => args[args.indexOf("--dispatch") + 1])).toEqual(["ctx_old", ids.dispatch(1)]);
+    expect(store.member(checker)).toMatchObject({ dispatchId: ids.dispatch(2), orcaTaskId: ids.task(2) });
+  });
+
+  it("falls back to the plugin's own delivery when the member can't send Orca's handoff mail", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+    const checker = await idleChecker(run);
+
+    // No caller shell (an older shell shim): the handoff can't go out as Orca mail, so the plugin types it in.
+    const passed = await shim(entry.agentId, "handoff", { to: "checker", context: "notes/a.txt is written" });
+    expect(passed.isError).toBe(false);
+    expect(on.callsOf("orchestration send")).toEqual([]);
+    expect(on.sent.filter((sent) => sent.terminalId === checker).map((sent) => sent.text).join("")).toContain("notes/a.txt is written");
+    // The receiver still has its handoff's dispatch; the plugin's typed message is what tells its turn.
+    expect(store.member(checker)?.dispatchId).toBe(ids.dispatch(2));
+    expect(new Orchestra(on, () => null).governs(store.member(checker))).toBe(false);
+    expect(store.get(run.id)!.handoffs.find((handoff) => handoff.kind === "pass")!.deliveredAt).toBeTruthy();
+  });
+
+  it("sends a reporting swarm member's worker_done from its own shell, settling its dispatch for the lead", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+    idleLead();
+    expect(store.member(entry.agentId)).toMatchObject({ dispatchId: ids.dispatch(1), orcaTaskId: ids.task(1) });
+
+    const execs: string[][] = [];
+    const caller = { handle: entry.agentId, exec: async (args: string[]) => (execs.push(args), {}) };
+    const reply = await handleShim({ command: "report", input: { result: "Wrote notes/a.txt" }, terminalId: entry.agentId, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    expect(reply.isError).toBe(false);
+    expect(execs).toEqual([["orchestration", "send", "--type", "worker_done", "--task-id", ids.task(1), "--dispatch-id", ids.dispatch(1), "--outcome", "succeeded", "--subject", entry.title, "--body", "Wrote notes/a.txt"]]);
+    // Settled by Orca: nothing left for the plugin to abandon.
+    expect(store.member(entry.agentId)?.dispatchId).toBeUndefined();
+    const after = store.get(run.id)!;
+    expect(after.handoffs.filter((handoff) => handoff.kind === "return")).toHaveLength(1);
+    expect(after.members[0]!.state).toBe("done");
+  });
+
+  it("gives the second handoff to the same member a new dispatch, after its first one was settled by worker_done", async () => {
+    const ids = takeWorkers();
+    expect(await detectOrchestration(on)).toBe(true);
+    const { run, entry } = await startSwarmRun();
+    const checker = await idleChecker(run);
+    idleLead();
+    // The entry member passes the work to the checker, then the checker reports back (worker_done settles its dispatch).
+    let execs: string[][] = [];
+    let caller = { handle: entry.agentId, exec: async (args: string[]) => (execs.push(args), {}) };
+    await handleShim({ command: "handoff", input: { to: "checker", context: "first pass" }, terminalId: entry.agentId, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    execs = [];
+    caller = { handle: checker, exec: async (args: string[]) => (execs.push(args), {}) };
+    await handleShim({ command: "report", input: { result: "Checked: all green." }, terminalId: checker, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    expect(store.member(checker)?.dispatchId).toBeUndefined();
+    // The entry member hands the work to the checker again: its own task and dispatch, and a new handoff mail.
+    execs = [];
+    caller = { handle: entry.agentId, exec: async (args: string[]) => (execs.push(args), {}) };
+    const again = await handleShim({ command: "handoff", input: { to: "checker", context: "please also check the header" }, terminalId: entry.agentId, workspaceId: "w", userDataPath: null, cwd: root, protocol: 2 }, caller as never);
+    expect(again.isError).toBe(false);
+    expect(store.member(checker)).toMatchObject({ dispatchId: ids.dispatch(3), orcaTaskId: ids.task(3) });
+    expect(execs).toEqual([["orchestration", "send", "--type", "handoff", "--to", `dispatch:${ids.dispatch(3)}`, "--subject", "Ensemble", "--body", expect.stringContaining("please also check the header")]]);
+    expect(store.get(run.id)!.handoffs.filter((handoff) => handoff.kind === "pass")).toHaveLength(2);
+  });
+
+  it("falls back to the plugin's own handoff delivery when Orca won't create the Run", async () => {
+    expect(await detectOrchestration(on)).toBe(true);
+    on.responses.set("orchestration run-create", () => { throw new Error("run-create: refused"); });
+    const { run, entry } = await startSwarmRun();
+    expect(store.member(entry.agentId)?.dispatchId).toBeUndefined();
+    expect(store.get(run.id)!.orcaRunId ?? null).toBeNull();
+    const checker = await idleChecker(run);
+    const passed = await shim(entry.agentId, "handoff", { to: "checker", context: "notes/a.txt is written" });
+    expect(passed.isError).toBe(false);
+    expect(on.callsOf("orchestration task-create")).toEqual([]);
+    expect(on.callsOf("orchestration dispatch")).toEqual([]);
+    expect(on.sent.filter((sent) => sent.terminalId === checker).map((sent) => sent.text).join("")).toContain("notes/a.txt is written");
+    expect(store.get(run.id)!.handoffs.find((handoff) => handoff.kind === "pass")!.deliveredAt).toBeTruthy();
+  });
+
+  it("keeps the plugin's own dispatch for a swarm member Orca won't take, and says so", async () => {
+    on.responses.set("orchestration run-create", { runId: "run_orca_refused" });
+    on.responses.set("orchestration task-create", { taskId: "task_refused" });
+    on.responses.set("orchestration dispatch", () => { throw new Error("dispatch: terminal is not an agent"); });
+    expect(await detectOrchestration(on)).toBe(true);
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", { brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt exists"] }, tasks: [{ title: "Write notes", role: "writer" }] });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    const started = await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    expect(started.isError).toBe(false);
+    expect(started.text).toContain("writer: Orca's orchestration did not take this member; the plugin dispatches it itself.");
+    const entry = store.leadRun("lead1", true)!.members[0]!;
+    expect(store.member(entry.agentId)?.dispatchId).toBeUndefined();
+    expect(entry.state).toBe("working");
+    // The swarm still hands off and reports as the plugin's own.
+    const passed = await shim(entry.agentId, "handoff", { to: "checker", context: "notes are written" });
+    expect(passed.isError).toBe(false);
+    expect(store.leadRun("lead1", true)!.handoffs.map((handoff) => handoff.kind)).toEqual(["goal", "pass"]);
+  });
+
+  it("runs a swarm end to end when Orca has no orchestration: only the support probe asks the CLI", async () => {
+    const older = new PlainOrca();
+    const calls: string[][] = [];
+    const answer = older.runCli.bind(older);
+    older.runCli = (async (args: string[]) => (calls.push(args), answer(args))) as never;
+    initCollaboration(older, store, async (session) => ({ team: session.team, source: "the test team" }), "/plugins/ensemble/bin/agent-team");
+    expect(await detectOrchestration(older)).toBe(false);
+    await store.setLead(lead("swarm"));
+    await shim("lead1", "brief", { brief: { title: "Docs", goal: "Write the docs", requirements: ["notes"], acceptance: ["a.txt exists"] }, tasks: [{ title: "Write notes", role: "writer" }] });
+    await store.setPendingBrief("lead1", { ...store.pendingBrief("lead1")!, confirmedBy: "panel" });
+    const started = await shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" });
+    expect(started.isError).toBe(false);
+    const run = store.leadRun("lead1", true)!;
+    const entry = run.members[0]!;
+    expect(store.member(entry.agentId)?.dispatchId).toBeUndefined();
+    expect(store.leadRun("lead1", true)!.orcaRunId ?? null).toBeNull();
+    older.idle("lead1");
+    expect((await shim(entry.agentId, "handoff", { to: "checker", context: "notes are written" })).isError).toBe(false);
+    const checker = store.leadRun("lead1", true)!.members.find((member) => member.role === "checker")!;
+    older.idle(checker.agentId);
+    expect((await shim(checker.agentId, "report", { result: "Checked: all green." })).isError).toBe(false);
+    older.idle(entry.agentId);
+    expect((await shim(entry.agentId, "report", { result: "Wrote notes/a.txt" })).isError).toBe(false);
+    expect(older.launched).toHaveLength(2);
+    expect(store.get(run.id)!.handoffs.map((handoff) => handoff.kind)).toEqual(["goal", "pass", "return", "return"]);
+    expect(calls.filter((args) => args[0] === "orchestration" && !args.includes("--help"))).toEqual([]);
   });
 });
 
@@ -1268,6 +1953,101 @@ describe("team members whose turn ends before their work does", () => {
   });
 });
 
+describe("a planner's turn end (#64)", () => {
+  const file = ".agents/teams/dev.team.json";
+  const planner = async (terminalId: string, startedAt: string) => {
+    vi.spyOn(fake, "listWorkspaces").mockResolvedValue([]);
+    await store.setPlanner({ terminalId, root, file, goal: "g", status: "planning", errors: [], startedAt, endedAt: null });
+    fake.agents.set(terminalId, { terminalId, title: null, agent: "claude", state: "working", stateStartedAt: Date.now(), workspaceId: "w", sessionId: "no-transcript", at: Date.now() });
+  };
+  const write = (text: string) => {
+    mkdirSync(join(root, ".agents", "teams"), { recursive: true });
+    writeFileSync(join(root, file), text);
+  };
+  /** The agent goes idle; the waits between the checks pass at once. */
+  const idle = async (terminalId: string) => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      let over = false;
+      const handled = onAgentStatus({ terminalId, state: "done" }).finally(() => (over = true));
+      while (!over) {
+        await vi.advanceTimersByTimeAsync(1000);
+        await new Promise((resolve) => setImmediate(resolve));
+      }
+      await handled;
+    } finally {
+      vi.useRealTimers();
+    }
+    return store.planner(terminalId)!;
+  };
+  const minuteAgo = () => new Date(Date.now() - 60_000).toISOString();
+
+  it("doesn't fail a planner that reports idle while it starts, and takes the file it writes later", async () => {
+    await planner("term_p1", new Date().toISOString());
+    // Orca can report it working for a moment as it starts, too.
+    await onAgentStatus({ terminalId: "term_p1", state: "working" });
+    expect(await idle("term_p1")).toMatchObject({ status: "planning", errors: [], endedAt: null });
+    write(JSON.stringify(team("delegation")));
+    expect(await idle("term_p1")).toMatchObject({ status: "done", errors: [] });
+  });
+
+  it("still fails one that worked and left no valid file, without a transcript to read", async () => {
+    await planner("term_p2", minuteAgo());
+    expect(await idle("term_p2")).toMatchObject({ status: "planning" });
+    await onAgentStatus({ terminalId: "term_p2", state: "working" });
+    write("{");
+    const job = await idle("term_p2");
+    expect(job.status).toBe("failed");
+    expect(job.errors[0]).toContain("not valid JSON");
+  });
+
+  it("marks a planning job failed once its terminal is gone, and lets the panel dismiss it", async () => {
+    await planner("term_p3", minuteAgo());
+    // Its terminal was closed, and Orca's agent row for it is no longer fresh.
+    fake.gone.add("term_p3");
+    fake.agents.set("term_p3", { terminalId: "term_p3", title: null, agent: "claude", state: "working", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() - 300_000 });
+    await store.setPlanner({ terminalId: "term_live", root, file, goal: "g", status: "planning", errors: [], startedAt: minuteAgo(), endedAt: null });
+    fake.agents.set("term_live", { terminalId: "term_live", title: null, agent: "claude", state: "working", stateStartedAt: Date.now(), workspaceId: "w", at: Date.now() });
+    const missing = new Set<string>();
+    await reapGonePlanners(store, fake, missing);
+    // One miss only remembers the job; the next check marks it failed. A live planner is left alone.
+    expect(store.planner("term_p3")!.status).toBe("planning");
+    expect(missing.has("term_p3")).toBe(true);
+    expect(missing.has("term_live")).toBe(false);
+    await reapGonePlanners(store, fake, missing);
+    const job = store.planner("term_p3")!;
+    expect(job.status).toBe("failed");
+    expect(job.endedAt).toBeTruthy();
+    expect(job.errors[0]).toContain("closed");
+    expect(store.planner("term_live")!.status).toBe("planning");
+    const api = createApi({ adapter: fake, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
+    expect(await api.dismissPlanner({ terminalId: "term_p3" })).toEqual({ ok: true });
+    expect(store.planner("term_p3")).toBeUndefined();
+  });
+});
+
+describe("planning a team with AI (#69)", () => {
+  const apiWith = (plannerAgent: string, plannerModel: string) =>
+    createApi({ adapter: fake, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent, plannerModel, runTitleInTabs: false }), locale: () => "en", problems: () => [] });
+
+  it("uses the planner agent and model from the plugin settings when the caller names neither", async () => {
+    const started = await apiWith("codex", "gpt-5.5").planTeam({ root, goal: "a team", name: "docs" });
+    expect(started.file).toBe(".agents/teams/docs.team.json");
+    expect(fake.launched.at(-1)).toMatchObject({ agent: "codex", model: "gpt-5.5" });
+    expect(store.planner(started.terminalId)).toMatchObject({ status: "planning", file: ".agents/teams/docs.team.json" });
+  });
+
+  it("lets the caller override the settings, and falls back to claude with its own model when nothing is set", async () => {
+    const api = apiWith("codex", "gpt-5.5");
+    await api.planTeam({ root, goal: "a team", name: "one", agent: "opencode", model: "qwen-max" });
+    expect(fake.launched.at(-1)).toMatchObject({ agent: "opencode", model: "qwen-max" });
+    await apiWith("", "").planTeam({ root, goal: "a team", name: "two" });
+    const launch = fake.launched.at(-1)!;
+    expect(launch.agent).toBe("claude");
+    expect(launch.model).toBeUndefined();
+  });
+});
+
 describe("OpenCode 2 launch hook", () => {
   const deps = (): HookDeps => ({ orca: worker, store, pluginRoot: "/plugins/agent-team", socket: "/tmp/s.sock", nodeBin: "/bin/node", settings: async () => ({ directive: true, defaultTeam: "", language: "auto" }), locale: () => "en" });
 
@@ -1361,7 +2141,7 @@ describe("dead lead notifications and cascade run shutdown", () => {
     run = claimTask(run, "term_w", "T1", at).run;
     await store.create(run);
 
-    const api = createApi({ adapter: fake, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
+    const api = createApi({ adapter: fake, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
     await api.endSession({ terminalId: "lead1" });
 
     const closed = store.get("run_cascade")!;
@@ -1391,7 +2171,7 @@ describe("dead lead notifications and cascade run shutdown", () => {
       return launch(input);
     });
     const close = vi.spyOn(fake, "closeTerminal").mockResolvedValue(undefined);
-    const api = createApi({ adapter: fake, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] });
+    const api = createApi({ adapter: fake, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
 
     const kickoff = mode === "swarm"
       ? shim("lead1", "kickoff", { userConfirmation: "confirmed in panel", entryRole: "writer" })
@@ -1461,5 +2241,165 @@ describe("MR B launch hook flags, prompt flags, and TTL", () => {
     await store.addLaunch({ id: "L0000B003", kind: "member", prompt: "stale", systemPrompt: "", createdAt: expiredAt });
     expect(store.launch("L0000B003")).toBeUndefined();
     expect(store.takeLaunch("L0000B003")).toBeUndefined();
+  });
+});
+
+describe("showing an agent in Orca (#90)", () => {
+  const chat = "structured-agent-session-39ac2af6";
+  /** The api over a host that records its calls and fails those named, and a CLI that fails like Orca's for a stale handle. */
+  const focusApi = (failing: string[] = []) => {
+    const calls: [string, unknown][] = [];
+    const host: OrcaWorker = {
+      ...worker,
+      host: {
+        has: () => true,
+        call: async <T,>(method: string, params?: unknown) => {
+          calls.push([method, params]);
+          if (failing.includes(method)) throw new Error("terminal_handle_stale");
+          return {} as T;
+        },
+      },
+    };
+    const adapter = new OrcaAdapter(host);
+    const cli = vi.spyOn(adapter, "runCli").mockRejectedValue(new Error("terminal_handle_stale"));
+    return { calls, cli, api: createApi({ adapter, store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] }) };
+  };
+  const member = (terminalId: string) => store.setMember({ terminalId, leadTerminalId: "lead1", role: "writer", agent: "opencode2", title: "writer 2", createdAt: new Date().toISOString() });
+
+  it("opens a chat's workspace, which is all Orca offers for a chat, and names its tab", async () => {
+    await store.setLead({ ...lead("team"), workspaceId: "repo1::/work/app" });
+    await member(chat);
+    const { api, calls, cli } = focusApi(["terminal.focus"]);
+    expect(await api.focus({ terminalId: chat })).toEqual({ ok: true, shown: "workspace", title: "writer 2" });
+    expect(calls).toEqual([["workspace.open", { workspaceId: "repo1::/work/app" }]]);
+    expect(cli).not.toHaveBeenCalled();
+  });
+
+  it("opens the workspace of a chat that leads", async () => {
+    await store.setLead({ ...lead("team"), terminalId: chat, workspaceId: "wt2:abc" });
+    const { api, calls } = focusApi();
+    expect(await api.focus({ terminalId: chat })).toEqual({ ok: true, shown: "workspace" });
+    expect(calls).toEqual([["workspace.open", { workspaceId: "identity:wt2:abc" }]]);
+  });
+
+  it("says why nothing came up", async () => {
+    await store.setLead(lead("team"));
+    await member("term_1");
+    expect(await focusApi(["terminal.focus"]).api.focus({ terminalId: "term_1" })).toEqual({ ok: false, shown: null, title: "writer 2", error: "terminal_handle_stale" });
+    expect(await focusApi().api.focus({ terminalId: "structured-agent-session-unknown" })).toMatchObject({ ok: false, error: "the chat's workspace is unknown" });
+  });
+
+  it("names a tab that carries its run's title as Orca shows it (#92)", async () => {
+    await store.setLead({ ...lead("team"), workspaceId: "wt2:abc" });
+    await member(chat);
+    await store.patchMember(chat, { tabName: "Docs · writer 2" });
+    expect(await focusApi().api.focus({ terminalId: chat })).toMatchObject({ shown: "workspace", title: "Docs · writer 2" });
+  });
+
+  it("focuses a terminal as before", async () => {
+    await store.setLead(lead("team"));
+    await member("term_1");
+    const { api, calls } = focusApi();
+    expect(await api.focus({ terminalId: "term_1" })).toEqual({ ok: true, shown: "agent", title: "writer 2" });
+    expect(calls).toEqual([["terminal.focus", { terminalId: "term_1" }]]);
+  });
+});
+
+describe("api.state stays under Orca's 1 MB reply cap (#58)", () => {
+  // A worker whose host answers the focused workspace, projects and workspaces like Orca does.
+  const stateApi = () => {
+    const host: OrcaWorker = {
+      ...worker,
+      host: {
+        has: () => true,
+        call: async <T,>(method: string) => {
+          if (method === "workspace.list") return { workspaces: [] } as T;
+          if (method === "project.list") return { projects: [] } as T;
+          if (method === "workspace.readContext") return null as T;
+          if (method === "settings.get") return { settings: {} } as T;
+          return {} as T;
+        },
+      },
+    };
+    return createApi({ adapter: new OrcaAdapter(host), store, settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] });
+  };
+
+  it("leaves an ended lead's finished run out of state, and session still returns it", async () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    await store.setLead({ ...lead("team"), endedAt: at });
+    await store.create({ ...createRun({ id: "run_finished", leadAgentId: "lead1", workspaceId: "w", mode: "team", title: "done", rounds: 1, language: "en", now: at }), status: "closed" });
+
+    const state = await stateApi().state();
+    const listed = state.leads.find((entry) => entry.terminalId === "lead1")!;
+    expect(listed.ended).toBe(true);
+    expect(listed.run).toBeNull();
+    expect(listed.runCount).toBe(1);
+    expect((await stateApi().session({ terminalId: "lead1" }))?.run?.id).toBe("run_finished");
+  });
+
+  it("keeps an open session's run in state", async () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    await store.setLead(lead("team"));
+    await store.create(createRun({ id: "run_active", leadAgentId: "lead1", workspaceId: "w", mode: "team", title: "active", rounds: 1, language: "en", now: at }));
+
+    const state = await stateApi().state();
+    expect(state.leads.find((entry) => entry.terminalId === "lead1")?.run?.id).toBe("run_active");
+  });
+
+  it("leaves an open session's closed run out too, names it, and session returns it with the whole team", async () => {
+    const at = new Date(Date.now() - 60_000).toISOString();
+    await store.setLead(lead("team"));
+    await store.create({ ...createRun({ id: "run_closed", leadAgentId: "lead1", workspaceId: "w", mode: "team", title: "done", rounds: 1, language: "en", now: at }), status: "closed" });
+
+    const listed = (await stateApi().state()).leads.find((entry) => entry.terminalId === "lead1")!;
+    expect(listed.ended).toBe(false);
+    expect(listed.run).toBeNull();
+    expect(listed.latestRun).toMatchObject({ id: "run_closed", status: "closed" });
+    // Only what the panel shows of the team: its roles' instructions are what made it heavy.
+    expect(Object.keys(listed.team).sort()).toEqual(["lead", "preset"]);
+    const full = await stateApi().session({ terminalId: "lead1" });
+    expect(full?.run?.id).toBe("run_closed");
+    expect(full?.team.roles).toHaveLength(2);
+  });
+
+  it("stays under the cap with 40 active runs, keeping the newest sessions' runs", async () => {
+    const at = Date.now() - 600_000;
+    // Three bytes a character: Orca counts bytes, not characters.
+    const long = "汉".repeat(600);
+    for (let index = 0; index < 40; index += 1) {
+      const terminalId = `lead_${index}`;
+      const createdAt = new Date(at + index * 1000).toISOString();
+      await store.setLead({ ...lead("team"), terminalId, createdAt });
+      const run = createRun({ id: `run_${index}`, leadAgentId: terminalId, workspaceId: "w", mode: "team", title: `run ${index}`, rounds: 1, language: "en", now: createdAt });
+      const posts = Array.from({ length: 40 }, (_, seq) => ({ seq: seq + 1, at: createdAt, round: 1, author: "writer", agentId: "term_w", kind: "note" as const, text: long, to: [], files: [] }));
+      await store.create({ ...run, posts });
+    }
+
+    const state = await stateApi().state();
+    expect(Buffer.byteLength(JSON.stringify(state))).toBeLessThan(1024 * 1024);
+    expect(state.leads).toHaveLength(40);
+    const kept = state.leads.map((entry) => entry.run !== null);
+    expect(kept[0]).toBe(true);
+    expect(kept.at(-1)).toBe(false);
+    expect(kept.indexOf(false)).toBe(kept.filter(Boolean).length);
+    // What was left out can still be asked for.
+    expect(state.leads.at(-1)!.latestRun).toMatchObject({ id: "run_0", status: "active" });
+  });
+
+  it("stays small with 40 ended sessions that each ran", async () => {
+    const at = Date.parse(new Date(Date.now() - 60_000).toISOString());
+    const long = "x".repeat(600);
+    for (let index = 0; index < 40; index += 1) {
+      const terminalId = `lead_${index}`;
+      const createdAt = new Date(at + index * 1000).toISOString();
+      await store.setLead({ ...lead("team"), terminalId, createdAt, endedAt: createdAt });
+      const run = createRun({ id: `run_${index}`, leadAgentId: terminalId, workspaceId: "w", mode: "team", title: `run ${index}`, rounds: 1, language: "en", now: createdAt });
+      const posts = Array.from({ length: 40 }, (_, seq) => ({ seq: seq + 1, at: createdAt, round: 1, author: "writer", agentId: "term_w", kind: "note" as const, text: long, to: [], files: [] }));
+      await store.create({ ...run, status: "closed", posts });
+    }
+
+    const state = await stateApi().state();
+    expect(state.leads).toHaveLength(40);
+    expect(JSON.stringify(state).length).toBeLessThan(500_000);
   });
 });

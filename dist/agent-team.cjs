@@ -7,7 +7,7 @@ var import_node_path3 = require("node:path");
 
 // src/shared/agents.ts
 var CHAT_AGENTS = /* @__PURE__ */ new Set(["claude", "codex", "omp", "grok", "cursor", "kimi", "copilot"]);
-var CHAT_OFFERED = /* @__PURE__ */ new Set([...CHAT_AGENTS, "opencode", "dsh"]);
+var CHAT_OFFERED = /* @__PURE__ */ new Set([...CHAT_AGENTS, "opencode", "antigravity", "dsh"]);
 var CHAT_HANDLE_PREFIX = "structured-agent-session-";
 function callerHandle(env) {
   if (env.ORCA_TERMINAL_HANDLE) return env.ORCA_TERMINAL_HANDLE;
@@ -79,6 +79,12 @@ function socketOwner(path, uid = process.getuid?.()) {
   } catch {
     return "none";
   }
+}
+function connectionDenied(error) {
+  return error?.code === "EPERM" || error?.code === "EACCES";
+}
+function deniedMessage(command, code) {
+  return `${command}: this shell is not allowed to connect to the Ensemble plugin (${code} on its socket), so nothing was sent. The plugin itself may be running. The agent's sandbox is the likely cause: run this command outside the sandbox (ask the user to approve it), or start the agent with full access.`;
 }
 function orcaCliName(os = process.platform) {
   return os === "win32" ? "orca.exe" : "orca";
@@ -203,6 +209,7 @@ async function main() {
   const paths = [...new Set([process.env.AGENT_TEAM_SOCKET, socketPath(pluginRoot()), runningSocket()].filter((path) => !!path))];
   const warned = /* @__PURE__ */ new Set();
   const reach = async () => {
+    let denied = null;
     for (const path of paths) {
       const owner = socketOwner(path);
       if (owner === "foreign" && !warned.has(path)) {
@@ -212,9 +219,10 @@ async function main() {
       }
       if (owner !== "own") continue;
       const outcome = await send(path, request);
-      if (outcome.kind !== "unreachable") return outcome;
+      if (outcome.kind === "denied") denied = outcome;
+      else if (outcome.kind !== "unreachable") return outcome;
     }
-    return { kind: "unreachable" };
+    return denied ?? { kind: "unreachable" };
   };
   const safe = /* @__PURE__ */ new Set(["help", "status", "wait", "board", "read"]);
   for (let attempt = 0; ; attempt += 1) {
@@ -223,6 +231,11 @@ async function main() {
       (outcome.isError ? process.stderr : process.stdout).write(outcome.text.endsWith("\n") ? outcome.text : `${outcome.text}
 `);
       return outcome.isError ? 1 : 0;
+    }
+    if (outcome.kind === "denied") {
+      process.stderr.write(`${deniedMessage("agent-team", outcome.code)}
+`);
+      return 2;
     }
     const retry = safe.has(command) && attempt < 8;
     if (outcome.kind === "dropped" && retry) {
@@ -248,6 +261,7 @@ function send(path, request) {
     let buffer = "";
     let reply = null;
     let connected = false;
+    let denied = null;
     socket.setEncoding("utf8");
     socket.setTimeout(62e4, () => {
       socket.destroy();
@@ -288,9 +302,12 @@ function send(path, request) {
         }
       }
       if (reply) resolve({ kind: "reply", text: reply.text, isError: reply.isError });
-      else resolve(connected ? { kind: "dropped" } : { kind: "unreachable" });
+      else if (connected) resolve({ kind: "dropped" });
+      else resolve(denied ? { kind: "denied", code: denied } : { kind: "unreachable" });
     });
-    socket.on("error", () => void 0);
+    socket.on("error", (error) => {
+      if (connectionDenied(error)) denied = String(error.code);
+    });
   });
 }
 void main().then((code) => process.exit(code));

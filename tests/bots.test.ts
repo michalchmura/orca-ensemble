@@ -56,7 +56,7 @@ function apiFor(worker: OrcaWorker, bots?: unknown) {
     if (args[0] === "bot" && bots !== undefined) return bots;
     throw new Error("no orca CLI");
   }) as typeof adapter.runCli;
-  return { api: createApi({ adapter, store: new Store(join(root, ".data")), settings: async () => ({ language: "auto", directive: true, defaultTeam: "" }), locale: () => "en", problems: () => [] }), cliCalls };
+  return { api: createApi({ adapter, store: new Store(join(root, ".data")), settings: async () => ({ language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false }), locale: () => "en", problems: () => [] }), cliCalls };
 }
 
 const repoPath = () => join(root, "repo");
@@ -137,7 +137,7 @@ describe("orca-ensemble for bots", () => {
   function client(projects: ProjectView[], presets: unknown[] = []) {
     const started: StartInput[] = [];
     const api = {
-      state: async () => ({ leads: [], projects, presets, settings: { language: "auto", directive: true, defaultTeam: "" } }),
+      state: async () => ({ leads: [], projects, presets, settings: { language: "auto", directive: true, defaultTeam: "", plannerAgent: "", plannerModel: "", runTitleInTabs: false } }),
       start: async (input: StartInput) => (started.push(input), { terminalId: "term_new", workspaceId: "w1", path: "/wt/fix" }),
     } as unknown as Api;
     const run = (command: string, ...args: string[]) =>

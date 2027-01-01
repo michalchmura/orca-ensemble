@@ -69,11 +69,6 @@ export interface RunMember {
   reminders: number;
   /** A round whose prompt couldn't reach it (it was busy in a turn of its own); it gets it once idle. 0 when none. */
   roundOwed: number;
-  /**
-   * Swarm: the seq of a handoff directed to this member that the plugin hasn't delivered yet; 0 when none. The plugin
-   * wakes it once idle, then clears this field.
-   */
-  handoffOwed: number;
 }
 
 export interface Claim {
@@ -159,6 +154,8 @@ export interface Handoff {
   kind: "goal" | "pass" | "return" | "summary";
   /** What the handing agent passes along: the goal and success criteria, or the progress so far. */
   context: string;
+  /** When the plugin delivered a goal or pass handoff to its receiver; null while it is still waiting to go in. */
+  deliveredAt?: string | null;
 }
 
 /**
@@ -209,6 +206,8 @@ export interface Run {
   leadReadSeq: number;
   /** The round the lead was last told about; 0 when never. */
   notifiedRound: number;
+  /** When the lead last collected results with agent-team wait; "" when never. */
+  leadCollectedAt: string;
   /** The run's data flow, newest last (see flow.ts). */
   events: RunEvent[];
   eventSeq: number;
@@ -258,6 +257,15 @@ export function memberTitle(role: string, taken: readonly string[] = []): string
   return `${name} ${n}`;
 }
 
+/** How much of a run's title a member's tab shows, so the member's own name stays in sight in a narrow tab. */
+const TAB_RUN_TITLE = 24;
+
+/** What a member's tab is called: its title, after its run's when there is one (`Add retry logic · tester`). */
+export function tabName(title: string, run?: { id: string; title: string }): string {
+  const runTitle = run && run.title !== run.id ? excerpt(run.title.replace(/\s+/g, " "), TAB_RUN_TITLE) : "";
+  return runTitle ? `${runTitle} · ${title}` : title;
+}
+
 export function createRun(input: { id: string; leadAgentId: string; workspaceId: string; mode: CollabMode; title: string; reason?: string; rounds?: number; brief?: Brief | null; planApproval?: boolean; language?: PromptLanguage; now: string }): Run {
   const rounds = input.mode === "team" ? Math.min(MAX_ROUNDS, Math.max(1, input.rounds ?? DEFAULT_TEAM_ROUNDS)) : 1;
   return {
@@ -284,6 +292,7 @@ export function createRun(input: { id: string; leadAgentId: string; workspaceId:
     leadMailNotified: 0,
     leadReadSeq: 0,
     notifiedRound: 0,
+    leadCollectedAt: "",
     events: [],
     eventSeq: 0,
     batches: [],
@@ -293,18 +302,35 @@ export function createRun(input: { id: string; leadAgentId: string; workspaceId:
 
 /** A run as read from disk; files written before the task board have no tasks. */
 export function normalizeRun(run: Run): Run {
+  // Runs written before delivery was tracked on each handoff kept the seq of the one pending handoff on its receiver.
+  const legacyOwed = new Map<string, number>();
+  for (const member of run.members as (RunMember & { handoffOwed?: number })[]) {
+    if (typeof member.handoffOwed === "number" && member.handoffOwed > 0) legacyOwed.set(member.agentId, member.handoffOwed);
+  }
+  const known = new Set(run.members.map((member) => member.agentId));
+  const rawHandoffs = Array.isArray((run as { handoffs?: unknown }).handoffs) ? (run as { handoffs: Handoff[] }).handoffs : [];
   return {
     ...run,
     language: run.language ?? "en",
     planApproval: run.planApproval ?? false,
     leadInboxSeq: run.leadInboxSeq ?? 0,
-    leadMailNotified: run.leadMailNotified ?? run.leadInboxSeq ?? 0,
+    // No notice is on its way when a run is read from disk: one that was when the worker stopped goes out again (#89).
+    leadMailNotified: run.leadInboxSeq ?? 0,
+    leadCollectedAt: run.leadCollectedAt ?? "",
     events: Array.isArray(run.events) ? run.events : [],
     batches: Array.isArray(run.batches) ? run.batches : [],
-    handoffs: Array.isArray((run as { handoffs?: unknown }).handoffs) ? (run as { handoffs: Handoff[] }).handoffs : [],
+    handoffs: rawHandoffs.map((handoff) => {
+      if (handoff.kind !== "goal" && handoff.kind !== "pass") return handoff;
+      if ("deliveredAt" in handoff) return handoff;
+      const pending = !known.has(handoff.to) || legacyOwed.get(handoff.to) === handoff.seq;
+      return { ...handoff, deliveredAt: pending ? null : handoff.at };
+    }),
     eventSeq: run.eventSeq ?? (Array.isArray(run.events) ? run.events.at(-1)?.seq ?? 0 : 0),
     tasks: (Array.isArray(run.tasks) ? run.tasks : []).map((task) => ({ ...task, plan: task.plan ? { ...task.plan, delivered: task.plan.delivered ?? true } : null, feedback: task.feedback ?? "", returnedBy: task.returnedBy ?? null })),
-    members: run.members.map((member) => ({ ...member, dispatches: member.dispatches ?? 0, inboxSeq: member.inboxSeq ?? 0, retired: member.retired ?? false, attentionTold: member.attentionTold ?? "", reminders: member.reminders ?? 0, roundOwed: member.roundOwed ?? 0, handoffOwed: member.handoffOwed ?? 0 })),
+    members: run.members.map((member) => {
+      const { handoffOwed: _legacy, ...rest } = member as RunMember & { handoffOwed?: number };
+      return { ...rest, dispatches: rest.dispatches ?? 0, inboxSeq: rest.inboxSeq ?? 0, retired: rest.retired ?? false, attentionTold: rest.attentionTold ?? "", reminders: rest.reminders ?? 0, roundOwed: rest.roundOwed ?? 0 };
+    }),
   };
 }
 
@@ -318,7 +344,7 @@ export function updateMember(run: Run, agentId: string, patch: Partial<RunMember
 
 /** Adds the member, or puts an existing one back to work on the new task. */
 export function upsertMember(run: Run, member: Pick<RunMember, "role" | "agentId" | "title" | "task">, now: string): Run {
-  const fresh: RunMember = { ...member, state: "working", result: null, collected: false, doneRound: 0, readSeq: memberOf(run, member.agentId)?.readSeq ?? 0, nudges: 0, dispatchedAt: now, dispatches: 0, inboxSeq: memberOf(run, member.agentId)?.inboxSeq ?? 0, retired: false, attentionTold: "", reminders: 0, roundOwed: 0, handoffOwed: 0 };
+  const fresh: RunMember = { ...member, state: "working", result: null, collected: false, doneRound: 0, readSeq: memberOf(run, member.agentId)?.readSeq ?? 0, nudges: 0, dispatchedAt: now, dispatches: 0, inboxSeq: memberOf(run, member.agentId)?.inboxSeq ?? 0, retired: false, attentionTold: "", reminders: 0, roundOwed: 0 };
   const exists = memberOf(run, member.agentId) !== undefined;
   return { ...run, updatedAt: now, members: exists ? run.members.map((entry) => (entry.agentId === member.agentId ? fresh : entry)) : [...run.members, fresh] };
 }
@@ -392,7 +418,7 @@ export function roundComplete(run: Run): boolean {
 export function runFinished(run: Run): boolean {
   if (!roundComplete(run)) return false;
   if (run.mode === "delegation") return true;
-  if (run.mode === "swarm") return !openTasks(run).length && !openHandoffs(run).length;
+  if (run.mode === "swarm") return !openTasks(run).length && !openHandoffs(run).length && !undeliveredHandoffs(run).length;
   return run.round >= run.rounds && !dispatchPlan(run).length && !pendingPlans(run).length && !undeliveredVerdicts(run).length && !owingMembers(run).length;
 }
 
@@ -400,13 +426,14 @@ export function workingMembers(run: Run): RunMember[] {
   return run.members.filter(busy);
 }
 
-/** Handoffs in a swarm run that are still in flight (goal/pass not yet returned or delivered). */
+/** Handoffs in a swarm run that are still in flight (goal/pass whose receiver has not yet handed it on or returned it). */
 export function openHandoffs(run: Run): Handoff[] {
   if (run.mode !== "swarm") return [];
-  // A handoff is open if it has kind "goal" or "pass" and no corresponding "return" or "summary" came after it.
-  const done = run.handoffs.some((h) => h.kind === "return" || h.kind === "summary");
-  if (done) return [];
-  return run.handoffs.filter((h) => h.kind === "goal" || h.kind === "pass");
+  return run.handoffs.filter((handoff) => {
+    if (handoff.kind !== "goal" && handoff.kind !== "pass") return false;
+    // Each handoff closes on its own: when its receiver passes the work on or returns it to the lead after receiving it.
+    return !run.handoffs.some((later) => later.seq > handoff.seq && later.from === handoff.to && (later.kind === "pass" || later.kind === "return"));
+  });
 }
 
 /** Tasks still to do: open, or being done. */
@@ -422,10 +449,25 @@ export function heldTasks(run: Run, agentId: string): BoardTask[] {
   return run.tasks.filter((task) => task.owner === agentId && task.state === "doing" && !waitsForVerdict(task));
 }
 
-/** Idle members of a team or swarm run the plugin wakes: a round prompt couldn't reach them, or they hold a task and have reminders left. */
+/** Idle members of a team or swarm run the plugin wakes: a round prompt couldn't reach them, or they hold a task or an open swarm handoff and have reminders left. */
 export function owingMembers(run: Run): string[] {
   if ((run.mode !== "team" && run.mode !== "swarm") || run.status !== "active") return [];
-  return run.members.filter((member) => member.state === "done" && !member.retired && (member.roundOwed === run.round || (heldTasks(run, member.agentId).length > 0 && member.reminders < MAX_REMINDERS))).map((member) => member.agentId);
+  return run.members.filter((member) => member.state === "done" && !member.retired && (member.roundOwed === run.round || ((heldTasks(run, member.agentId).length > 0 || owedHandoffs(run, member.agentId).length > 0) && member.reminders < MAX_REMINDERS))).map((member) => member.agentId);
+}
+
+/** Swarm: open handoffs a member still holds (handed to it and not yet passed on or returned). */
+export function owedHandoffs(run: Run, agentId: string): Handoff[] {
+  if (run.mode !== "swarm") return [];
+  return openHandoffs(run).filter((handoff) => handoff.to === agentId);
+}
+
+/** Swarm: open handoffs whose receiver stopped without passing them on or returning them, and was reminded as often as it gets. */
+export function stalledHandoffs(run: Run): Handoff[] {
+  if (run.mode !== "swarm") return [];
+  return openHandoffs(run).filter((handoff) => {
+    const member = memberOf(run, handoff.to);
+    return member !== undefined && member.state === "done" && !member.retired && member.reminders >= MAX_REMINDERS;
+  });
 }
 
 /** Tasks held by members that are idle and were reminded as often as they get: the lead wakes them or reassigns the tasks. */
@@ -490,6 +532,13 @@ export function nextStep(run: Run): NextStep {
     // Wake members that received a handoff but are idle (the delivery woke them; this covers a retry).
     const remind = owingMembers(run);
     if (remind.length) return { kind: "remind", agentIds: remind };
+    if (tell) return tell;
+    if (!roundComplete(run)) return { kind: "none" };
+    // The lead hears "all results are back" only once every handoff is closed and delivered; while a member stopped
+    // holding an open handoff and reminders are used up, the lead hears that instead.
+    if (run.notifiedRound >= run.round) return { kind: "none" };
+    if (runFinished(run)) return run.members.some((member) => !member.collected) ? { kind: "notify-lead" } : { kind: "none" };
+    return stalledHandoffs(run).length ? { kind: "notify-lead" } : { kind: "none" };
   }
   if (tell) return tell;
   if (!roundComplete(run)) return { kind: "none" };
@@ -563,22 +612,16 @@ export function summarizeBatch(run: Run, text: string, now: string): Run {
 // ---------------------------------------------------------------------------------------------------------------------
 // Swarm handoffs
 
-/** Appends a handoff record and marks its receiver as owing it, so the plugin delivers it once the member is idle. */
+/** Appends a handoff record; a goal or pass handoff stays undelivered until the plugin delivers it to its receiver. */
 export function addHandoff(run: Run, handoff: Omit<Handoff, "seq">, now: string): { run: Run; handoff: Handoff } {
   const seq = (run.handoffs.at(-1)?.seq ?? 0) + 1;
-  const fresh: Handoff = { ...handoff, seq };
-  let next = { ...run, updatedAt: now, handoffs: [...run.handoffs, fresh] };
-  if (handoff.kind === "goal" || handoff.kind === "pass") {
-    next = { ...next, members: next.members.map((member) => (member.agentId === handoff.to ? { ...member, handoffOwed: seq } : member)) };
-  }
-  return { run: next, handoff: fresh };
+  const fresh: Handoff = { ...handoff, seq, deliveredAt: handoff.kind === "goal" || handoff.kind === "pass" ? handoff.deliveredAt ?? null : handoff.deliveredAt };
+  return { run: { ...run, updatedAt: now, handoffs: [...run.handoffs, fresh] }, handoff: fresh };
 }
 
-/** Handoffs the plugin hasn't delivered yet: a member still owes the seq, or the receiver isn't a member yet (a role name). */
+/** Handoffs the plugin hasn't delivered yet. */
 export function undeliveredHandoffs(run: Run): Handoff[] {
-  const owed = new Set(run.members.filter((member) => member.handoffOwed > 0).map((member) => member.handoffOwed));
-  const known = new Set(run.members.map((member) => member.agentId));
-  return run.handoffs.filter((handoff) => (handoff.kind === "goal" || handoff.kind === "pass") && (owed.has(handoff.seq) || !known.has(handoff.to)));
+  return run.handoffs.filter((handoff) => (handoff.kind === "goal" || handoff.kind === "pass") && !handoff.deliveredAt);
 }
 
 /** Points a handoff at the member that was started for it, so it counts as delivered. */
@@ -587,9 +630,9 @@ export function resolveHandoff(run: Run, seq: number, agentId: string, now: stri
   return markHandoffDelivered(pointed, seq, now);
 }
 
-/** Clears a delivered handoff's owed marker; the caller puts the receiver back to work itself. */
+/** Marks a handoff delivered; the caller puts the receiver back to work itself. */
 export function markHandoffDelivered(run: Run, seq: number, now: string): Run {
-  return { ...run, updatedAt: now, members: run.members.map((member) => (member.handoffOwed === seq ? { ...member, handoffOwed: 0 } : member)) };
+  return { ...run, updatedAt: now, handoffs: run.handoffs.map((handoff) => (handoff.seq === seq ? { ...handoff, deliveredAt: now } : handoff)) };
 }
 
 /** A swarm member's finished result going back to the lead, who collects and sums up. */
@@ -607,7 +650,7 @@ export function summarizeSwarm(run: Run, text: string, now: string): Run {
 
 /** The lead has seen every finished member's result, and the posts up to `readSeq` (all of them when omitted). */
 export function markCollected(run: Run, now: string, readSeq?: number): Run {
-  return { ...run, updatedAt: now, leadReadSeq: Math.max(run.leadReadSeq, readSeq ?? run.posts.at(-1)?.seq ?? 0), members: run.members.map((member) => (busy(member) ? member : { ...member, collected: true })) };
+  return { ...run, updatedAt: now, leadCollectedAt: now, leadReadSeq: Math.max(run.leadReadSeq, readSeq ?? run.posts.at(-1)?.seq ?? 0), members: run.members.map((member) => (busy(member) ? member : { ...member, collected: true })) };
 }
 
 /**
@@ -1011,7 +1054,7 @@ const WORDS = {
     memberState: { working: "working", done: "finished", attention: "needs attention", failed: "failed" } as Record<MemberState, string>,
     runState: { closed: "closed", finished: "finished", progress: "in progress" },
     run: (id: string, mode: string, pattern: string, title: string) => `Run ${id} (${mode} mode, ${pattern}) "${title}"`,
-    roundOf: (round: number, rounds: number) => `round ${round} of ${rounds}`, batch: (round: number) => `batch ${round}`,
+    roundOf: (round: number, rounds: number) => `round ${round} of ${rounds}`, batch: (round: number) => `batch ${round}`, handoffs: (count: number) => `${count} handoffs`,
     task: "task", claims: "Claims", noMembers: "no members yet", board: (count: number, unread: number) => `Board: ${count} posts, ${unread} unread.`,
     mode: { team: "team", delegation: "delegation", swarm: "swarm" } as Record<CollabMode, string>,
     colon: ": ", comma: ", ", paren: (text: string) => ` (${text})`,
@@ -1029,7 +1072,7 @@ const WORDS = {
     memberState: { working: "进行中", done: "已完成", attention: "需处理", failed: "失败" } as Record<MemberState, string>,
     runState: { closed: "已结束", finished: "已完成", progress: "进行中" },
     run: (id: string, mode: string, pattern: string, title: string) => `运行 ${id}（${mode}模式，${pattern}）「${title}」`,
-    roundOf: (round: number, rounds: number) => `第 ${round}/${rounds} 轮`, batch: (round: number) => `第 ${round} 批`,
+    roundOf: (round: number, rounds: number) => `第 ${round}/${rounds} 轮`, batch: (round: number) => `第 ${round} 批`, handoffs: (count: number) => `${count} 次交接`,
     task: "任务", claims: "已认领", noMembers: "还没有成员", board: (count: number, unread: number) => `黑板：${count} 条帖子，${unread} 条未读。`,
     mode: { team: "团队", delegation: "委派", swarm: "蜂群" } as Record<CollabMode, string>,
     colon: "：", comma: "，", paren: (text: string) => `（${text}）`,
@@ -1047,9 +1090,9 @@ const WORDS = {
     memberState: { working: "進行中", done: "已完成", attention: "需處理", failed: "失敗" } as Record<MemberState, string>,
     runState: { closed: "已結束", finished: "已完成", progress: "進行中" },
     run: (id: string, mode: string, pattern: string, title: string) => `執行 ${id}（${mode}模式，${pattern}）「${title}」`,
-    roundOf: (round: number, rounds: number) => `第 ${round}/${rounds} 輪`, batch: (round: number) => `第 ${round} 批`,
+    roundOf: (round: number, rounds: number) => `第 ${round}/${rounds} 輪`, batch: (round: number) => `第 ${round} 批`, handoffs: (count: number) => `${count} 次交接`,
     task: "任務", claims: "已認領", noMembers: "還沒有成員", board: (count: number, unread: number) => `黑板：${count} 則貼文，${unread} 則未讀。`,
-    mode: { team: "團隊", delegation: "委派" } as Record<CollabMode, string>,
+    mode: { team: "團隊", delegation: "委派", swarm: "蜂群" } as Record<CollabMode, string>,
     colon: "：", comma: "，", paren: (text: string) => `（${text}）`,
     shortened: (readOne: string) => `（以上結果和計畫有刪節。讀取單一任務全文：${readOne}。）`,
     detail: { role: "角色", owner: "負責人", after: "依賴", addedBy: "建立者", updated: "更新於", detail: "說明", result: "結果", plan: "計畫", leadSaid: "協調者", sentBack: "被退回", waiting: "等待中" },
@@ -1160,7 +1203,7 @@ export function runSummary(run: Run, readOne?: string): string {
   const lang = run.language ?? "en";
   const w = WORDS[lang];
   const state = run.status === "closed" ? w.runState.closed : runFinished(run) ? w.runState.finished : w.runState.progress;
-  const head = `${w.run(run.id, w.mode[run.mode], MODE_SPECS[run.mode].pattern, run.title)} · ${state} · ${run.mode === "team" ? w.roundOf(run.round, run.rounds) : run.mode === "swarm" ? `${run.handoffs.length} handoffs` : w.batch(run.round)}`;
+  const head = `${w.run(run.id, w.mode[run.mode], MODE_SPECS[run.mode].pattern, run.title)} · ${state} · ${run.mode === "team" ? w.roundOf(run.round, run.rounds) : run.mode === "swarm" ? w.handoffs(run.handoffs.length) : w.batch(run.round)}`;
   const members = run.members.map((member) => `- ${memberName(member, isChinese(lang))}: ${w.memberState[member.state]}${member.task ? ` · ${w.task}: ${excerpt(member.task, 120)}` : ""}`);
   const claims = run.claims.length ? [`${w.claims}:`, ...run.claims.map((claim) => `- ${claim.role}: ${claim.path || "."}`)] : [];
   return [head, ...(members.length ? members : [`- ${w.noMembers}`]), ...claims, run.tasks.length ? taskBoardText(run, lang, readOne) : "", (run.mode === "team" || run.mode === "swarm") ? w.board(run.posts.length, run.posts.filter((post) => post.seq > run.leadReadSeq).length) : ""].filter(Boolean).join("\n");

@@ -14,7 +14,7 @@ import { OrcaAdapter, type OrcaWorker } from "./adapter";
 import { createApi } from "./api";
 import { CLIENT_BIN, handleClient } from "./client";
 import { installAgentTeamCommand, installClientCommand, installClientCommandIfFree, reclaimCurrent, removeCurrent, writeCurrent } from "./client-install";
-import { endLead, handleShim, initCollaboration, lastMessage, noteAgentWorking, onAgentStatus, startSweep } from "./collab";
+import { endLead, handleShim, initCollaboration, lastMessage, noteAgentWorking, onAgentStatus, reapGonePlanners, startSweep } from "./collab";
 import { onAgentLaunch, onAgentPrompt, type HookDeps } from "./hooks";
 import { listenRetrying, listenWhenFree, privateSocketFolder } from "./listen";
 import { adoptEarlierState } from "./migrate";
@@ -61,14 +61,21 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
       orca.log(`installing agent-team in ~/.local/bin: ${String(error)}`);
     }
   }
-  initCollaboration(adapter, store, (lead) => teamOfLead(orca, lead), teamBin, teamShim);
+  initCollaboration(adapter, store, (lead) => teamOfLead(orca, lead), teamBin, teamShim, async () => (await settings()).runTitleInTabs);
   const problems: string[] = [];
   if (!adapter.cliPath) problems.push("The orca CLI was not found (it is neither beside Orca nor named by ORCA_CLI_COMMAND, ORCA_CLI_BIN_DIR or PATH), so members can't be started or messaged in the background.");
 
   const settings = async (): Promise<AppState["settings"]> => {
     const read: Record<string, unknown> = (await orca.host.call<{ settings: Record<string, unknown> }>("settings.get", {}).catch(() => ({ settings: {} as Record<string, unknown> }))).settings;
     const language = isPromptLanguage(read.language) ? read.language : "auto";
-    return { language, directive: read.nativeDirective !== false, defaultTeam: typeof read.defaultTeam === "string" ? read.defaultTeam : "" };
+    return {
+      language,
+      directive: read.nativeDirective !== false,
+      defaultTeam: typeof read.defaultTeam === "string" ? read.defaultTeam : "",
+      plannerAgent: typeof read.plannerAgent === "string" ? read.plannerAgent : "",
+      plannerModel: typeof read.plannerModel === "string" ? read.plannerModel : "",
+      runTitleInTabs: read.runTitleInTabs === true,
+    };
   };
 
   // ----- Panels: one request handler per API method; changes are pushed so panels refresh.
@@ -229,8 +236,9 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
   reclaim.unref?.();
   const stopSweep = startSweep();
 
-  // Leads whose terminal is gone end; checked now and then, not on every view.
+  // Leads and planners whose terminal is gone end; checked now and then, not on every view.
   const missingLeads = new Set<string>();
+  const missingPlanners = new Set<string>();
   let checkingLiveness = false;
   const liveness = setInterval(() => {
     if (checkingLiveness) return;
@@ -248,6 +256,7 @@ export default async function activate(orca: OrcaWorker): Promise<void> {
           missingLeads.delete(lead.terminalId);
         } else missingLeads.add(lead.terminalId);
       }
+      await reapGonePlanners(store, adapter, missingPlanners).catch(() => undefined);
       await store.prune();
     })().catch(() => undefined).finally(() => { checkingLiveness = false; });
   }, 120_000);

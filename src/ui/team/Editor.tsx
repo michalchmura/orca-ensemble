@@ -2,7 +2,7 @@
 // undo history, inline problems, and actions to save the team as a preset or start a session with it.
 import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import { MODE_SPECS, TEAM_MODES, type TeamMode } from "../../shared/modes";
-import { blankTeam, candidateHandle, DEFAULT_MAX_MEMBERS, MAX_MEMBERS_LIMIT, runtimeLabel } from "../../shared/team";
+import { blankTeam, candidateHandle, DEFAULT_MAX_MEMBERS, MAX_MEMBERS_LIMIT, runtimeLabel, type Team } from "../../shared/team";
 import { t } from "../i18n";
 import { AgentAvatar, Button, Icon, Segmented } from "../kit";
 import { call } from "../orca";
@@ -310,10 +310,28 @@ function EmptyBlock({ icon, text, action, field }: { icon: string; text: string;
 
 /**
  * The team editor. `variant` "preset" edits one of the plugin's presets: the session saves it instead of a file, there
- * is no "Save as preset". In the panel, `onBack` leaves for the Teams tab and `projectPath` is the project to start in.
+ * is no "Save as preset". In the panel, `onBack` leaves for the Teams tab and `projectPath` is the project to start in. `variant` "override" edits an in-memory one-off team
+ * for the Start tab: nothing is saved to disk or presets, and `onApply` / `onReset` / `onBack` return to the panel.
  */
-export function Editor({ session, variant = "file", projectPath, onBack }: { session: DocSession; variant?: "file" | "preset"; projectPath?: string; onBack?(): void }) {
+export function Editor({
+  session,
+  variant = "file",
+  projectPath,
+  onBack,
+  onApply,
+  onReset,
+  overrideLabel,
+}: {
+  session: DocSession;
+  variant?: "file" | "preset" | "override";
+  projectPath?: string;
+  onBack?(): void;
+  onApply?(team: Team): void;
+  onReset?(): void;
+  overrideLabel?: string;
+}) {
   const isPreset = variant === "preset";
+  const isOverride = variant === "override";
   const first = session.value;
   const [broken, setBroken] = useState<BrokenDraft | null>(first.kind === "broken" ? first : null);
   const [readOnly, setReadOnly] = useState(session.readOnly);
@@ -374,12 +392,12 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
 
   // Saves now: flushes the file (or the preset), the same save Orca runs on ⌘S.
   const save = useCallback(() => {
-    if (session.readOnly) return;
+    if (session.readOnly || isOverride) return;
     void session.flush().then(
       () => push({ text: t(isPreset ? "editor.presetUpdated" : "editor.saved"), tone: "ok" }),
       (reason: unknown) => push({ text: t(isPreset ? "editor.presetUpdateFailed" : "editor.saveFailed", { error: String((reason as Error)?.message ?? reason) }), tone: "bad" }),
     );
-  }, [session, push, isPreset]);
+  }, [session, push, isPreset, isOverride]);
 
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
@@ -389,7 +407,7 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
       const key = event.key.toLowerCase();
       if (key === "s" || event.code === "KeyS") {
         event.preventDefault();
-        save();
+        if (!isOverride) save();
       } else if (key === "z" || event.code === "KeyZ") {
         event.preventDefault();
         if (event.shiftKey) redo();
@@ -401,7 +419,7 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [undo, redo, save]);
+  }, [undo, redo, save, isOverride]);
 
   // The section in view, for the side navigation.
   useEffect(() => {
@@ -514,7 +532,7 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
   };
 
   const sectionErrors = (id: SectionId) => check.issues.filter((issue) => issue.level === "error" && sectionOf(issue.field) === id).length;
-  const title = team.name.trim() || t("editor.untitled");
+  const title = (isOverride ? overrideLabel?.trim() : "") || team.name.trim() || t("editor.untitled");
   const language: LanguageChoice = team.language ?? "auto";
 
   return (
@@ -523,11 +541,22 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
         <header className="te-bar">
           <div className="te-bar-in">
             <div className="te-crumb">
-              {onBack ? <button type="button" className="te-tool" title={t("editor.backToTeams")} aria-label={t("editor.backToTeams")} onClick={onBack}><Icon name="arrow-left" size={14} /></button> : null}
-              <span className="te-logo"><Icon name={isPreset ? "star" : "users"} size={14} /></span>
-              <span className="te-crumb-kind">{t(isPreset ? "editor.presetKind" : "editor.kind")}</span>
+              {onBack ? (
+                <button
+                  type="button"
+                  className="te-tool"
+                  title={t(isOverride ? "editor.backToStart" : "editor.backToTeams")}
+                  aria-label={t(isOverride ? "editor.backToStart" : "editor.backToTeams")}
+                  onClick={onBack}
+                >
+                  <Icon name="arrow-left" size={14} />
+                </button>
+              ) : null}
+              <span className="te-logo"><Icon name={isPreset ? "star" : isOverride ? "edit" : "users"} size={14} /></span>
+              <span className="te-crumb-kind">{t(isPreset ? "editor.presetKind" : isOverride ? "editor.overrideKind" : "editor.kind")}</span>
               <Icon name="right" size={12} style={{ opacity: 0.5 }} />
               <span className="te-crumb-name">{title}</span>
+              {isOverride ? <span className="te-ro te-ro-info"><Icon name="info" size={11} />{t("editor.overrideBadge")}</span> : null}
               {readOnly ? <span className="te-ro"><Icon name="lock" size={11} />{t("editor.readOnlyBadge")}</span> : null}
             </div>
             <div className="te-bar-actions">
@@ -535,19 +564,46 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
                 <button type="button" className="te-tool" disabled={!history.canUndo || readOnly} title={t("editor.undoKey")} aria-label={t("editor.undo")} onClick={undo}><Icon name="undo" size={14} /></button>
                 <button type="button" className="te-tool" disabled={!history.canRedo || readOnly} title={t("editor.redoKey")} aria-label={t("editor.redo")} onClick={redo}><Icon name="redo" size={14} /></button>
               </div>
-              <Button icon="save" onClick={save} disabled={readOnly} title={t(isPreset ? "editor.presetSaveKey" : "editor.saveKey")}>{t("editor.save")}</Button>
-              <Status check={check} team={team} onJump={jumpTo} />
-              {isPreset ? null : (
-                <Button icon="star" onClick={savePreset} disabled={!check.team || saving} title={check.team ? t("editor.savePresetHint") : t("editor.fixFirst")}>
-                  <span className="te-hide-sm">{t("editor.savePreset")}</span>
-                </Button>
+              {isOverride ? null : (
+                <Button icon="save" onClick={save} disabled={readOnly} title={t(isPreset ? "editor.presetSaveKey" : "editor.saveKey")}>{t("editor.save")}</Button>
               )}
-              <Button variant="primary" icon="play" onClick={() => setStarting(true)}>
-                {t("editor.start")}
-              </Button>
+              <Status check={check} team={team} onJump={jumpTo} />
+              {isOverride ? (
+                <>
+                  <Button icon="refresh" onClick={onReset} title={t("editor.overrideResetHint")}>{t("editor.overrideReset")}</Button>
+                  <Button
+                    variant="primary"
+                    icon="check"
+                    disabled={!check.team}
+                    title={check.team ? t("editor.overrideApplyHint") : t("editor.fixFirst")}
+                    onClick={() => { if (check.team) onApply?.(check.team); }}
+                  >
+                    {t("editor.overrideApply")}
+                  </Button>
+                </>
+              ) : (
+                <>
+                  {isPreset ? null : (
+                    <Button icon="star" onClick={savePreset} disabled={!check.team || saving} title={check.team ? t("editor.savePresetHint") : t("editor.fixFirst")}>
+                      <span className="te-hide-sm">{t("editor.savePreset")}</span>
+                    </Button>
+                  )}
+                  <Button variant="primary" icon="play" onClick={() => setStarting(true)}>
+                    {t("editor.start")}
+                  </Button>
+                </>
+              )}
             </div>
           </div>
         </header>
+
+        {isOverride ? (
+          <div className="te-banner info"><Icon name="info" size={14} /><span>{t("editor.overrideBanner")}</span></div>
+        ) : null}
+
+        {isOverride && check.errors > 0 ? (
+          <div className="te-banner bad"><Icon name="alert" size={14} /><span>{t("editor.overrideInvalid", { count: check.errors })}</span></div>
+        ) : null}
 
         {readOnly ? (
           <div className="te-banner"><Icon name="lock" size={14} />{t("editor.readOnly")}</div>
@@ -567,7 +623,11 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
               );
             })}
             <div className="te-nav-foot">
-              <span className="kbd">⌘Z</span> {t("editor.undo")} · <span className="kbd">⌘S</span> {t("editor.save")}
+              {isOverride ? (
+                <><span className="kbd">⌘Z</span> {t("editor.undo")}</>
+              ) : (
+                <><span className="kbd">⌘Z</span> {t("editor.undo")} · <span className="kbd">⌘S</span> {t("editor.save")}</>
+              )}
             </div>
           </nav>
 
@@ -665,11 +725,11 @@ export function Editor({ session, variant = "file", projectPath, onBack }: { ses
                 )}
               </Section>
             </fieldset>
-            <footer className="te-foot">{t(isPreset ? "editor.presetFooter" : "editor.footer")}</footer>
+            <footer className="te-foot">{t(isOverride ? "editor.overrideFooter" : isPreset ? "editor.presetFooter" : "editor.footer")}</footer>
           </main>
         </div>
 
-        {starting ? (
+        {!isOverride && starting ? (
           <StartModal
             projectPath={projectPath}
             team={team}

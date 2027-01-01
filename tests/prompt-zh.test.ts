@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
-import { addPost, addTasks, createRun, upsertMember, type BoardPost, type BoardTask, type Brief, type Run } from "../src/shared/collab";
+import { addHandoff, addPost, addTasks, createRun, upsertMember, type BoardPost, type BoardTask, type Brief, type Run } from "../src/shared/collab";
 import { PLUGIN_MESSAGE_PREFIX, TEAM_BIN } from "../src/shared/modes";
 import * as en from "../src/shared/prompt";
 import * as zh from "../src/shared/prompt-zh";
@@ -66,6 +66,9 @@ function cases(chineseModule: typeof en = zh): Array<[string, string, string]> {
   const post: BoardPost = addPost(plain, { author: "fast", agentId: "f1", kind: "question", text: "Which field holds the email?", to: ["api"], files: ["src/api/schema.ts"] }, NOW).post;
   // api (a1) holds T1 and stopped without finishing it, after its reminders.
   const stalled: Run = { ...plain, tasks: plain.tasks.map((entry, at) => (at === 0 ? { ...entry, state: "doing" as const, owner: "a1", ownerTitle: "api" } : entry)), members: plain.members.map((member) => (member.agentId === "a1" ? { ...member, state: "done" as const, reminders: 2 } : member)) };
+  // api (a1) was handed work in a swarm and stopped holding it, after its reminders.
+  const swarmGoal = addHandoff(makeRun(false, "swarm"), { at: NOW, from: "lead", to: "a1", taskId: null, kind: "goal", context: "Write the schema." }, NOW).run;
+  const swarmStalled: Run = { ...swarmGoal, members: swarmGoal.members.map((member) => (member.agentId === "a1" ? { ...member, state: "done" as const, reminders: 2 } : member)) };
   const both = <A extends unknown[]>(label: string, pick: (m: typeof en) => (...args: A) => string, ...args: A): [string, string, string] => [label, pick(en)(...args), pick(chineseModule)(...args)];
   return [
     both("orchestratorPrompt", (m) => m.orchestratorPrompt, team, ".agents/teams/web.team.json"),
@@ -95,6 +98,9 @@ function cases(chineseModule: typeof en = zh): Array<[string, string, string]> {
     both("leadNoticePrompt (team)", (m) => m.leadNoticePrompt, plain),
     both("leadNoticePrompt (delegation)", (m) => m.leadNoticePrompt, delegation),
     both("leadNoticePrompt (swarm)", (m) => m.leadNoticePrompt, makeRun(false, "swarm")),
+    both("leadNoticePrompt (swarm stalled)", (m) => m.leadNoticePrompt, swarmStalled),
+    both("stalledLine (swarm)", (m) => m.stalledLine, swarmStalled),
+    both("swarmReminderPrompt", (m) => m.swarmReminderPrompt, swarmStalled, [swarmStalled.handoffs[0]!]),
     both("swarmKickoffPrompt", (m) => m.swarmKickoffPrompt, makeRun(false, "swarm"), brief, [role, freeRole], role, ""),
     both("handoffPrompt", (m) => m.handoffPrompt, makeRun(false, "swarm"), "api", "Add login endpoint", "Done the schema, need the handler."),
     both("planWaitingPrompt", (m) => m.planWaitingPrompt, gated, approved),

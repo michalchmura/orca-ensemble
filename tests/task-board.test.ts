@@ -363,6 +363,8 @@ describe("waking the lead instead of making it wait", () => {
     expect(nextStep(busy)).toEqual({ kind: "tell-lead", mail: 1, attention: [] });
     const old = normalizeRun({ ...run, leadMailNotified: undefined, members: run.members.map(({ attentionTold: _told, ...member }) => member) } as unknown as Run);
     expect([old.leadMailNotified, old.members[0]!.attentionTold]).toEqual([0, ""]);
+    // A notice that was on its way when the worker stopped never went in: the lead is told again (#89).
+    expect(nextStep(normalizeRun({ ...busy, leadMailNotified: 1 }))).toEqual({ kind: "tell-lead", mail: 1, attention: [] });
   });
 });
 

@@ -1,6 +1,6 @@
-// A chat Orca runs in a tool process several chats share (antigravity's `agy acp`, Hermes) carries no caller identity,
+// A chat Orca runs in a tool process several chats share (Hermes; antigravity's `agy acp` on older Orcas) carries no caller identity,
 // only a token Orca's CLI trades for it (issue #13): agent-team asks `orca status` in its shell which chat it is, says
-// what to do when Orca can't tell, and the plugin runs these agents in terminals.
+// what to do when Orca can't tell, and the plugin runs Hermes in terminals.
 import { execFile } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { build } from "esbuild";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { callerFromStatus, sharedCallerProblem, sharedToolCaller, surfaceOf } from "../src/shared/agents";
+import { callerFromStatus, callerHandle, CHAT_OFFERED, sharedCallerProblem, sharedToolCaller, surfaceOf } from "../src/shared/agents";
 import { socketPath } from "../src/shared/paths";
 import { privateSocketFolder } from "../src/worker/listen";
 
@@ -39,11 +39,21 @@ describe("a chat in a shared tool process", () => {
     expect(sharedCallerProblem(null)).toContain("ORCA_AGENT_SESSION_TOOL_TOKEN");
   });
 
-  it("runs antigravity and hermes in a terminal, even when a team asks for a chat", () => {
-    expect(surfaceOf({ agent: "antigravity", surface: "chat" })).toBe("terminal");
+  it("runs hermes in a terminal, even when a team asks for a chat", () => {
     expect(surfaceOf({ agent: " hermes ", surface: "chat" })).toBe("terminal");
-    expect(surfaceOf({ agent: "antigravity" })).toBe("terminal");
+    expect(CHAT_OFFERED.has("hermes")).toBe(false);
     expect(surfaceOf({ agent: "claude", surface: "chat" })).toBe("chat");
+  });
+
+  // Orca gives each antigravity chat an `agy acp` of its own now, whose shells name their caller (#61).
+  it("runs antigravity as a chat when a team asks for one, and in a terminal otherwise", () => {
+    expect(CHAT_OFFERED.has("antigravity")).toBe(true);
+    expect(surfaceOf({ agent: "antigravity", surface: "chat" })).toBe("chat");
+    expect(surfaceOf({ agent: "antigravity", surface: "terminal" })).toBe("terminal");
+    expect(surfaceOf({ agent: "antigravity" })).toBe("terminal");
+    const env = { ORCA_ACP_DIRECT_MCP_AGENT: "antigravity", ORCA_STRUCTURED_SESSION: "1", ORCA_AGENT_SESSION_ID: "antigravity_1" };
+    expect(sharedToolCaller(env)).toBeNull();
+    expect(callerHandle(env)).toBe("structured-agent-session-antigravity_1");
   });
 });
 
